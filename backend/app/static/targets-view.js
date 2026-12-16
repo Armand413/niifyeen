@@ -21,6 +21,16 @@
     return "Non enregistrée dans la base";
   }
 
+  function governanceText(t) {
+    var parts = [];
+    if (t.created_by) parts.push("Désignée par " + t.created_by);
+    if (t.validated_by) parts.push("validée par " + t.validated_by);
+    if (typeof t.expires_at === "number") {
+      parts.push("retrait automatique à " + new Date(t.expires_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+    }
+    return parts.join(" · ");
+  }
+
   function card(t, opts) {
     var wrap = el("div", null, "target-card");
     wrap.style.borderLeftColor = safeColor(t.color);
@@ -39,8 +49,20 @@
     name.append(dot, el("span", t.label));
     main.appendChild(name);
     main.appendChild(el("div", matchText(t.profile, t.source), "target-match"));
-    main.appendChild(el("div", opts.live === false ? "" : "En attente de détection…", "target-live"));
+    main.appendChild(el("div", t.pending ? "En attente de validation par un second opérateur : pas encore suivie."
+                                         : (opts.live === false ? "" : "En attente de détection…"), "target-live"));
+    var gov = governanceText(t);
+    if (gov) main.appendChild(el("div", gov, "target-match"));
+    if (t.motif) main.appendChild(el("div", "Motif : " + t.motif, "target-match"));
     head.appendChild(main);
+
+    if (t.pending && opts.onValidate) {
+      var ok = el("button", "Valider", "btn-primary target-remove");
+      ok.type = "button";
+      ok.setAttribute("aria-label", "Valider " + t.label);
+      ok.addEventListener("click", function () { opts.onValidate(t); });
+      head.appendChild(ok);
+    }
 
     if (opts.onRemove) {
       var btn = el("button", "Retirer", "btn-danger target-remove");
@@ -74,7 +96,7 @@
     return wrap;
   }
 
-  /** data = réponse de GET /targets. opts : { onRemove(target), openProfiles, live }. */
+  /** data = réponse de GET /targets. opts : { onRemove(target), onValidate(target), openProfiles, live }. */
   function render(container, data, opts) {
     opts = opts || {};
     container.replaceChildren();
@@ -89,6 +111,7 @@
   }
 
   function liveText(t, meta) {
+    if (t.pending) return { kind: "idle", text: "En attente de validation par un second opérateur" };
     var cam = function (id) { return (meta && meta[id] && meta[id].label) || id; };
     if (t.active && t.camera_id) {
       return { kind: "active", text: "Vue sur « " + cam(t.camera_id) + " »" + (typeof t.score === "number" ? " (" + t.score.toFixed(2) + ")" : "") };

@@ -26,6 +26,13 @@
     var statusBox = $("status");
     function say(text, isError) { statusBox.textContent = text; statusBox.className = "hint" + (isError ? " error" : ""); }
     function changed() { if (onChange) return onChange(); }
+    /** Motif et durée saisis dans le formulaire commun (exigés par le serveur pour toute désignation). */
+    function governance() {
+      var m = ids.motif ? $("motif") : null, d = ids.duree ? $("duree") : null;
+      var out = { motif: m ? m.value : "" };
+      if (d && d.value) out.duree_min = Number(d.value);
+      return out;
+    }
 
     async function loadPeople() {
       var select = $("pick");
@@ -71,7 +78,7 @@
       var id = Number($("pick").value);
       if (!id) { say("Choisissez d'abord une personne.", true); return; }
       try {
-        var r = await call("POST", "/api/targets/from-person", { participant_id: id });
+        var r = await call("POST", "/api/targets/from-person", Object.assign({ participant_id: id }, governance()));
         say("Cible ajoutée — " + r.targets_count + " cible(s) suivie(s).");
         await changed();
       } catch (e) { say(e.message, true); }
@@ -94,7 +101,7 @@
 
     $("resume").addEventListener("click", async function () {
       try {
-        var r = await call("POST", "/api/targets/session/resume");
+        var r = await call("POST", "/api/targets/session/resume", governance());
         var parts = [r.added + " ajoutée(s)"];
         if (r.already_tracked) parts.push(r.already_tracked + " déjà suivie(s)");
         if (r.missing) parts.push(r.missing + " personne(s) supprimée(s) de la base");

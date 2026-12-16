@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="fr" data-theme="dark"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NiifYéén — Comptes et journal d'audit</title>
+<script>
+  try { var t = JSON.parse(localStorage.getItem("niifyeen.theme")); if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t); } catch (e) {}
+</script>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="app-body">
+<div class="app">
+  <aside id="sidebar" class="sidebar"></aside>
+  <main class="page">
+    <header class="toolbar">
+      <h1>Comptes et journal d'audit</h1>
+      <span class="toolbar-spacer"></span>
+      <span class="chip" id="me"></span>
+    </header>
+
+    <div class="page-body">
+      <section class="card">
+        <h2>Mon mot de passe</h2>
+        <form id="pwForm" class="form-grid" novalidate>
+          <div class="field"><label for="pwOld">Mot de passe actuel</label><input id="pwOld" type="password" autocomplete="current-password" maxlength="200"></div>
+          <div class="field"><label for="pwNew">Nouveau mot de passe (10 caractères au moins)</label><input id="pwNew" type="password" autocomplete="new-password" maxlength="200"></div>
+          <div class="field wide"><button class="btn primary" type="submit">Changer le mot de passe</button><span class="hint" id="pwMsg" role="status"></span></div>
+        </form>
+      </section>
+
+      <section class="card" id="adminOnly" hidden>
+        <h2>Opérateurs</h2>
+        <div class="table-wrap">
+          <table class="data">
+            <thead><tr><th scope="col">Identifiant</th><th scope="col">Rôle</th><th scope="col">État</th>
+              <th scope="col">Dernière connexion</th><th scope="col">Actions</th></tr></thead>
+            <tbody id="opRows"></tbody>
+          </table>
+        </div>
+        <h2 style="margin-top:16px">Créer un compte</h2>
+        <form id="opForm" class="form-grid" novalidate>
+          <div class="field"><label for="opUser">Identifiant</label><input id="opUser" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"><span class="hint">a-z, 0-9, point, tiret, soulignement</span></div>
+          <div class="field"><label for="opPass">Mot de passe provisoire</label><input id="opPass" type="password" autocomplete="new-password" maxlength="200"><span class="hint">À transmettre en main propre ; l'opérateur le change ensuite ici.</span></div>
+          <div class="field"><label for="opRole">Rôle</label><select id="opRole"><option value="operateur">Opérateur</option><option value="admin">Administrateur</option></select></div>
+          <div class="field"><label>&nbsp;</label><button class="btn primary" type="submit">Créer</button></div>
+          <p class="hint field wide" id="opMsg" role="status"></p>
+        </form>
+      </section>
+
+      <section class="card" id="journal" hidden>
+        <h2>Journal d'audit</h2>
+        <p class="muted">Qui a désigné, validé, retiré une cible, consulté ou modifié une fiche, et pourquoi. Le journal ne peut être ni
+          modifié ni effacé depuis l'application. Il peut être exporté pour un contrôle (autorité de protection des données, hiérarchie).</p>
+        <div class="filter-row" style="display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin-bottom:10px">
+          <div class="field"><label for="fAction">Type d'action</label>
+            <select id="fAction"><option value="">Toutes</option><option value="cible.">Cibles</option><option value="personne.">Fiches</option>
+              <option value="connexion">Connexions</option><option value="operateur.">Comptes</option></select></div>
+          <div class="field"><label for="fOperator">Opérateur</label><input id="fOperator" maxlength="32" autocomplete="off"></div>
+          <button class="btn" type="button" id="btnFilter">Filtrer</button>
+          <a class="btn" href="/api/audit.csv" id="btnCsv">Exporter (CSV)</a>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead><tr><th scope="col">Date</th><th scope="col">Opérateur</th><th scope="col">Action</th><th scope="col">Cible / fiche</th>
+              <th scope="col">Motif</th><th scope="col">Détails</th></tr></thead>
+            <tbody id="auditRows"></tbody>
+          </table>
+        </div>
+        <p class="muted" id="auditEmpty" hidden>Aucune entrée.</p>
+        <button class="btn" type="button" id="btnMore" hidden>Entrées plus anciennes</button>
+      </section>
+    </div>
+  </main>
+</div>
+<script src="/static/shell.js"></script>
+<script src="/static/operators.js"></script>
+</body></html>

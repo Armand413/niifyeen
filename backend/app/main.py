@@ -11,15 +11,16 @@ from typing import List, Optional, Union
 
 import numpy as np
 from fastapi import (FastAPI, UploadFile, File, Form, HTTPException, WebSocket,
-                     WebSocketDisconnect, Query)
+                     WebSocketDisconnect, Query, Request)
 from pydantic import BaseModel, ConfigDict, Field
-from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Response, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config
 from .db import (Authority, Dispatch, init_db, SessionLocal, Participant, EmbeddingRef, Detection,
-                 utcnow, to_iso_utc, delete_participant, save_target_move, Event)
+                 utcnow, to_iso_utc, delete_participant, save_target_move, Event, epoch_to_utc)
 from .people import PersonError
+from . import auth
 from . import alerts, camera_probe, dispatch, events, inbox, floors, history, people, supervision, target_profile, target_sessions
 from .camera_manager import CameraManager, CameraError, normalize_source, source_kind
 from .db_logger import DBLogger
@@ -27,7 +28,8 @@ from .supervision import SupervisionMonitor
 from .person_pipeline import PersonPipeline
 from .reid import GlobalReId
 from .target_path import TargetWorker
-from .targets import (TargetRegistry, TargetLimitError, DuplicateTargetError, make_thumbnail)
+from .targets import (TargetRegistry, TargetLimitError, DuplicateTargetError, TargetValidationError, ExpiryWorker,
+                      make_thumbnail)
 from .video_stream import mjpeg_frames
 from .vision import read_image_bytes, detect_faces_safe
 
@@ -107,6 +109,19 @@ def _apply_targets():
         cam.set_targets(targets)
 
 
+def _on_targets_expired(expired):
+    """Cibles arrivées à échéance : on prévient les caméras et on l'inscrit au journal."""
+    _apply_targets()
+    for t in expired:
+        auth.audit_now(auth.SYSTEM, "cible.expiration", target_label=t.label, participant_id=_target_pid(t),
+                       details={"designee_par": t.created_by})
+
+
+def _target_pid(target) -> Optional[int]:
+    m = target.match or {}
+    return m.get("participant_id") if m.get("matched") else None
+
+
 def _make_pipeline(cfg: dict):
     """Crée le traitement d'une caméra à partir de sa configuration enregistrée."""
     width, height = cfg.get("capture_width"), cfg.get("capture_height")
@@ -151,6 +166,8 @@ async def lifespan(app: FastAPI):
 
     app.state.target_worker = TargetWorker(app.state.targets, lambda: app.state.cams)
     app.state.target_worker.start()
+    app.state.expiry = ExpiryWorker(app.state.targets, _on_targets_expired)
+    app.state.expiry.start()
     app.state.logger = DBLogger(lambda: app.state.cams)
     app.state.logger.start()
     app.state.monitor = SupervisionMonitor(lambda: app.state.cams, app.state.targets.items,
@@ -180,6 +197,7 @@ async def lifespan(app: FastAPI):
         app.state.alerts.stop()
         app.state.monitor.stop()
         app.state.logger.stop()
+        app.state.expiry.stop()
         app.state.target_worker.stop()
         app.state.camera_manager.stop_all()
 
@@ -197,6 +215,248 @@ async def _revalidate_pages(request, call_next):
             and "cache-control" not in response.headers:
         response.headers["Cache-Control"] = "no-cache"
     return response
+
+
+# ---------- Connexion des opérateurs ----------
+_LOCAL_OPERATOR = {"id": 0, "username": "local", "role": "admin"}   # utilisé seulement si NIIFYEEN_AUTH=0
+_PUBLIC_PATHS = {"/login", "/api/auth/status", "/api/auth/login", "/api/auth/setup", "/favicon.ico"}
+_UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _client_ip(request) -> str:
+    return request.client.host if request.client else "?"
+
+
+def _same_origin(request) -> bool:
+    """Protection CSRF en plus du cookie SameSite=Strict : une requête qui modifie quelque chose doit venir d'une page de
+    ce serveur (en-tête Origin identique à l'hôte appelé)."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return True                    # clients hors navigateur (tests, scripts locaux)
+    host = request.headers.get("host", "")
+    return origin.split("://", 1)[-1].rstrip("/") == host
+
+
+def current_operator(conn) -> Optional[dict]:
+    if not config.AUTH_ENABLED:
+        return dict(_LOCAL_OPERATOR)
+    return auth.SESSIONS.get(conn.cookies.get(auth.COOKIE_NAME))
+
+
+@app.middleware("http")
+async def _require_login(request, call_next):
+    path = request.url.path
+    if request.method in _UNSAFE and not _same_origin(request):
+        return JSONResponse({"detail": "Requête refusée (origine différente)."}, status_code=403)
+    if path.startswith("/static/") or path in _PUBLIC_PATHS:
+        return await call_next(request)
+    op = current_operator(request)
+    if op is None:
+        wants_page = request.method == "GET" and "text/html" in request.headers.get("accept", "")
+        if wants_page:
+            return RedirectResponse("/login?next=" + path if path not in ("/", "") else "/login", status_code=303)
+        return JSONResponse({"detail": "Connexion requise."}, status_code=401)
+    request.state.operator = op
+    return await call_next(request)
+
+
+def _who(request) -> dict:
+    return getattr(request.state, "operator", None) or current_operator(request) or {"id": None, "username": None,
+                                                                                         "role": ""}
+
+
+def _require_admin(request) -> dict:
+    op = _who(request)
+    if op.get("role") != "admin":
+        raise HTTPException(403, "Réservé aux administrateurs.")
+    return op
+
+
+def _auth_http(exc: auth.AuthError) -> HTTPException:
+    return HTTPException(exc.status, str(exc))
+
+
+def _set_session_cookie(response, token: str, request) -> None:
+    response.set_cookie(auth.COOKIE_NAME, token, httponly=True, samesite="strict", path="/",
+                        secure=request.url.scheme == "https", max_age=config.SESSION_HOURS * 3600)
+
+
+class LoginIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(max_length=64)
+    password: str = Field(max_length=200)
+
+
+class PasswordIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    old: str = Field(max_length=200)
+    new: str = Field(max_length=200)
+
+
+class OperatorIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(max_length=64)
+    password: str = Field(max_length=200)
+    role: str = Field("operateur", pattern="^(admin|operateur)$")
+
+
+class OperatorUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    active: Optional[bool] = None
+    role: Optional[str] = Field(None, pattern="^(admin|operateur)$")
+    password: Optional[str] = Field(None, max_length=200)
+
+
+@app.get("/login", response_class=HTMLResponse)
+def page_login():
+    return (BASE_DIR / "static" / "login.html").read_text(encoding="utf-8")
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    db = SessionLocal()
+    try:
+        needs_setup = config.AUTH_ENABLED and auth.count_operators(db) == 0
+    finally:
+        db.close()
+    op = current_operator(request)
+    return {"auth_enabled": config.AUTH_ENABLED, "needs_setup": needs_setup,
+            "operator": {"username": op["username"], "role": op["role"]} if op else None,
+            "target_validation": config.TARGET_REQUIRE_VALIDATION}
+
+
+@app.post("/api/auth/setup")
+def auth_setup(body: LoginIn, request: Request):
+    """Premier démarrage : création du compte administrateur, uniquement depuis cet ordinateur."""
+    if not config.AUTH_ENABLED:
+        raise HTTPException(409, "La connexion est désactivée.")
+    if _client_ip(request) not in ("127.0.0.1", "::1", "testclient"):
+        raise HTTPException(403, "Le premier compte doit être créé depuis l'ordinateur du serveur.")
+    db = SessionLocal()
+    try:
+        if auth.count_operators(db) > 0:
+            raise HTTPException(409, "Un compte existe déjà : connectez-vous.")
+        try:
+            op = auth.create_operator(db, body.username, body.password, "admin", created_by="installation")
+        except auth.AuthError as exc:
+            raise _auth_http(exc)
+        token = auth.SESSIONS.create(op)
+        out = {"username": op.username, "role": op.role}
+    finally:
+        db.close()
+    response = JSONResponse({"ok": True, "operator": out}, status_code=201)
+    _set_session_cookie(response, token, request)
+    return response
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginIn, request: Request):
+    db = SessionLocal()
+    try:
+        try:
+            op = auth.login(db, body.username, body.password, _client_ip(request))
+        except auth.AuthError as exc:
+            raise _auth_http(exc)
+        token = auth.SESSIONS.create(op)
+        out = {"username": op.username, "role": op.role}
+    finally:
+        db.close()
+    response = JSONResponse({"ok": True, "operator": out})
+    _set_session_cookie(response, token, request)
+    return response
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request):
+    op = _who(request)
+    auth.SESSIONS.revoke(request.cookies.get(auth.COOKIE_NAME))
+    auth.audit_now(op.get("username"), "deconnexion")
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(auth.COOKIE_NAME, path="/")
+    return response
+
+
+@app.post("/api/auth/password")
+def auth_password(body: PasswordIn, request: Request):
+    op = _who(request)
+    if not op.get("id"):
+        raise HTTPException(409, "La connexion est désactivée.")
+    db = SessionLocal()
+    try:
+        auth.change_own_password(db, op["id"], body.old, body.new)
+    except auth.AuthError as exc:
+        raise _auth_http(exc)
+    finally:
+        db.close()
+    return {"ok": True}
+
+
+@app.get("/operators", response_class=HTMLResponse)
+def page_operators():
+    """Tout opérateur y change son mot de passe ; les sections comptes et journal ne s'affichent que pour un administrateur
+    (et leurs routes refusent les autres)."""
+    return (BASE_DIR / "static" / "operators.html").read_text(encoding="utf-8")
+
+
+@app.get("/api/operators")
+def api_operators(request: Request):
+    _require_admin(request)
+    db = SessionLocal()
+    try:
+        return {"operators": auth.list_operators(db)}
+    finally:
+        db.close()
+
+
+@app.post("/api/operators", status_code=201)
+def api_operator_create(body: OperatorIn, request: Request):
+    me = _require_admin(request)
+    db = SessionLocal()
+    try:
+        op = auth.create_operator(db, body.username, body.password, body.role, created_by=me["username"])
+        return auth.operator_out(op)
+    except auth.AuthError as exc:
+        raise _auth_http(exc)
+    finally:
+        db.close()
+
+
+@app.put("/api/operators/{operator_id}")
+def api_operator_update(operator_id: int, body: OperatorUpdate, request: Request):
+    me = _require_admin(request)
+    db = SessionLocal()
+    try:
+        op = auth.update_operator(db, operator_id, me, active=body.active, role=body.role, password=body.password)
+        return auth.operator_out(op)
+    except auth.AuthError as exc:
+        raise _auth_http(exc)
+    finally:
+        db.close()
+
+
+@app.get("/api/audit")
+def api_audit(request: Request, limit: int = Query(100, ge=1, le=500), before_id: int = Query(None, ge=1),
+              action: str = Query("", max_length=40), operator: str = Query("", max_length=64)):
+    _require_admin(request)
+    db = SessionLocal()
+    try:
+        return {"entries": auth.list_audit(db, limit, before_id, action, operator),
+                "actions": auth.ACTION_LABELS}
+    finally:
+        db.close()
+
+
+@app.get("/api/audit.csv")
+def api_audit_csv(request: Request):
+    me = _require_admin(request)
+    db = SessionLocal()
+    try:
+        auth.audit(db, me["username"], "audit.export")
+        data = auth.audit_csv(db)
+    finally:
+        db.close()
+    return Response("\ufeff" + data, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="niifyeen-journal-audit.csv"'})
 
 
 # ---------- Pages ----------
@@ -546,6 +806,7 @@ def list_participants():
 
 @app.post("/participants/enroll")
 async def enroll(
+    request: Request,
     nom: str = Form(..., max_length=config.MAX_NAME_LENGTH),
     prenom: str = Form("", max_length=config.MAX_PERSON_NAME),
     matricule: str = Form("", max_length=config.MAX_MATRICULE),
@@ -587,13 +848,15 @@ async def enroll(
         db.close()
 
     refresh_known()
+    auth.audit_now(_who(request).get("username"), "personne.enrolement", participant_id=participant_id,
+                   details={"photos": len(found)})
     return {"participant_id": participant_id, "display_name": shown, "saved_embeddings": len(found),
             "ignored_photos": len(photos) - len(found)}
 
 
 @app.delete("/participants/{participant_id}")
 @app.delete("/api/people/{participant_id}")
-def remove_participant(participant_id: int):
+def remove_participant(participant_id: int, request: Request):
     db = SessionLocal()
     try:
         result = delete_participant(db, participant_id)
@@ -602,6 +865,7 @@ def remove_participant(participant_id: int):
     if result is None:
         raise HTTPException(404, "Personne introuvable.")
     refresh_known()
+    auth.audit_now(_who(request).get("username"), "personne.suppression", participant_id=participant_id)
     return {"deleted": True, **result}
 
 
@@ -628,11 +892,13 @@ def api_list_people(q: str = Query("", max_length=100), statut: str = Query("", 
 
 
 @app.get("/api/people/{participant_id}")
-def api_person(participant_id: int):
+def api_person(participant_id: int, request: Request):
     _require_identities()
     db = SessionLocal()
     try:
-        return people.person_detail(db, participant_id, app.state.camera_meta)
+        detail = people.person_detail(db, participant_id, app.state.camera_meta)
+        auth.audit(db, _who(request).get("username"), "personne.consultation", participant_id=participant_id)
+        return detail
     except PersonError as exc:
         raise _person_error(exc)
     finally:
@@ -640,11 +906,13 @@ def api_person(participant_id: int):
 
 
 @app.put("/api/people/{participant_id}")
-def api_update_person(participant_id: int, body: PersonIn):
+def api_update_person(participant_id: int, body: PersonIn, request: Request):
     db = SessionLocal()
     try:
         fields = people.clean_person_input({k: getattr(body, k) for k in body.model_fields_set}, creating=False)
         person = people.update_person(db, participant_id, fields)
+        auth.audit(db, _who(request).get("username"), "personne.modification", participant_id=participant_id,
+                   details={"champs": sorted(fields.keys())})
         view = {"id": person.id, "display_name": person.display_name, "actif": bool(person.actif)}
     except PersonError as exc:
         raise _person_error(exc)
@@ -1106,13 +1374,47 @@ def _target_json(target, db) -> dict:
         "created_at": target.created_at, "source": target.source,
         "photo_url": f"/targets/{target.id}/photo?v={int(target.created_at * 1000)}" if target.photo else None,
         "profile": target_profile.render_profile(db, target.match, app.state.camera_meta),
+        **target.public(),
     }
 
 
+def _clean_motif(motif: Optional[str]) -> str:
+    text_ = " ".join((motif or "").split())
+    if len(text_) < config.TARGET_MOTIF_MIN:
+        raise HTTPException(400, f"Indiquez le motif de la désignation ({config.TARGET_MOTIF_MIN} caractères au moins) : "
+                                 "il est inscrit au journal d'audit.")
+    if len(text_) > config.TARGET_MOTIF_MAX:
+        raise HTTPException(400, f"Motif trop long ({config.TARGET_MOTIF_MAX} caractères au plus).")
+    return text_
+
+
+def _clean_duration(minutes: Optional[int]) -> int:
+    value = config.TARGET_DEFAULT_MINUTES if minutes is None else int(minutes)
+    if not 5 <= value <= config.TARGET_MAX_MINUTES:
+        raise HTTPException(400, f"La durée de suivi doit être comprise entre 5 et {config.TARGET_MAX_MINUTES} minutes.")
+    return value
+
+
+def _governance(request, motif: Optional[str], minutes: Optional[int]) -> dict:
+    """Champs obligatoires de toute désignation : auteur, motif, échéance, et attente de validation si exigée."""
+    return {"created_by": _who(request).get("username"), "motif": _clean_motif(motif),
+            "expires_at": time.time() + _clean_duration(minutes) * 60,
+            "pending": config.TARGET_REQUIRE_VALIDATION}
+
+
+def _audit_designation(target, extra: Optional[dict] = None) -> None:
+    auth.audit_now(target.created_by, "cible.designation", target_label=target.label, participant_id=_target_pid(target),
+                   motif=target.motif, details={"source": target.source, "expire_utc": to_iso_utc(epoch_to_utc(target.expires_at or time.time())),
+                                                "en_attente_de_validation": target.pending, **(extra or {})})
+
+
 @app.post("/search/by-image")
-async def search_by_image(photos: List[UploadFile] = File(...)):
-    """Ajoute une cible à partir de 1 à 10 photos. Les cibles déjà définies sont conservées."""
+async def search_by_image(request: Request, photos: List[UploadFile] = File(...),
+                          motif: str = Form("", max_length=2000), duree_min: Optional[int] = Form(None)):
+    """Ajoute une cible à partir de 1 à 10 photos. Les cibles déjà définies sont conservées.
+    Le motif et la durée de suivi sont obligatoires (la durée a une valeur par défaut)."""
     registry = app.state.targets
+    gov = _governance(request, motif, duree_min)
     found = await _embeddings_from_uploads(photos[:config.MAX_SEARCH_PHOTOS])
     if not found:
         return {"target_set": False, "reason": "no_valid_face", "targets_count": len(registry)}
@@ -1126,7 +1428,7 @@ async def search_by_image(photos: List[UploadFile] = File(...)):
     try:
         match = target_profile.find_match(db, mean_emb)
         try:
-            target = registry.add(mean_emb, photo=thumbnail, match=match)
+            target = registry.add(mean_emb, photo=thumbnail, match=match, **gov)
         except TargetLimitError as exc:
             raise HTTPException(409, str(exc))
         except DuplicateTargetError as exc:
@@ -1135,6 +1437,7 @@ async def search_by_image(photos: List[UploadFile] = File(...)):
         body = _target_json(target, db)
     finally:
         db.close()
+    _audit_designation(target, {"photos": len(found)})
 
     return {"target_set": True, "target_threshold": config.TARGET_THRESHOLD,
             "nb_photos_utilisees": len(found), "targets_count": len(registry),
@@ -1144,6 +1447,14 @@ async def search_by_image(photos: List[UploadFile] = File(...)):
 class TargetFromPerson(BaseModel):
     model_config = ConfigDict(extra="forbid")
     participant_id: int = Field(ge=1)
+    motif: str = Field("", max_length=2000)
+    duree_min: Optional[int] = None
+
+
+class TargetGovernanceIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    motif: str = Field("", max_length=2000)
+    duree_min: Optional[int] = None
 
 
 class TargetSettings(BaseModel):
@@ -1151,7 +1462,7 @@ class TargetSettings(BaseModel):
     max: int = Field(ge=1, le=config.TARGETS_HARD_LIMIT)
 
 
-def _add_person_target(db, participant_id: int):
+def _add_person_target(db, participant_id: int, gov: dict):
     """Ajoute comme cible une personne enrôlée, à partir de ses empreintes de référence (aucune photo requise)."""
     registry = app.state.targets
     if participant_id in registry.participant_ids():
@@ -1162,7 +1473,7 @@ def _add_person_target(db, participant_id: int):
         raise HTTPException(404, str(exc))
     match = target_sessions.person_match(db, participant_id, embedding)
     try:
-        return registry.add(embedding, photo=None, match=match, source="person")
+        return registry.add(embedding, photo=None, match=match, source="person", **gov)
     except TargetLimitError as exc:
         raise HTTPException(409, str(exc))
     except DuplicateTargetError as exc:
@@ -1170,17 +1481,19 @@ def _add_person_target(db, participant_id: int):
 
 
 @app.post("/api/targets/from-person")
-def target_from_person(body: TargetFromPerson):
+def target_from_person(body: TargetFromPerson, request: Request):
     """Choisit une personne de la base comme cible (sans renvoyer de photo)."""
     if not config.HISTORY_SHOW_IDENTITIES:
         raise HTTPException(403, "Identités masquées : choix d'une personne indisponible.")
+    gov = _governance(request, body.motif, body.duree_min)
     db = SessionLocal()
     try:
-        target = _add_person_target(db, body.participant_id)
+        target = _add_person_target(db, body.participant_id, gov)
         _apply_targets()
         payload = _target_json(target, db)
     finally:
         db.close()
+    _audit_designation(target)
     return {"target_set": True, "targets_count": len(app.state.targets), "target": payload}
 
 
@@ -1243,10 +1556,12 @@ def save_target_session():
 
 
 @app.post("/api/targets/session/resume")
-def resume_target_session():
-    """Remet comme cibles les personnes de la session sauvegardée (nouvelles trajectoires)."""
+def resume_target_session(body: TargetGovernanceIn, request: Request):
+    """Remet comme cibles les personnes de la session sauvegardée (nouvelles trajectoires). Un motif est exigé :
+    chaque cible reprise est inscrite au journal comme une nouvelle désignation."""
     if not config.HISTORY_SHOW_IDENTITIES:
         raise HTTPException(403, "Identités masquées : reprise indisponible.")
+    gov = _governance(request, body.motif, body.duree_min)
     db = SessionLocal()
     try:
         data = target_sessions.load_session(db)
@@ -1255,7 +1570,8 @@ def resume_target_session():
         added, already, missing = 0, 0, 0
         for pid in data["participant_ids"]:
             try:
-                _add_person_target(db, pid)
+                target = _add_person_target(db, pid, gov)
+                _audit_designation(target, {"reprise_de_session": True})
                 added += 1
             except HTTPException as exc:
                 if exc.status_code == 404:
@@ -1294,10 +1610,13 @@ def list_targets():
 
 
 @app.delete("/targets/{target_id}")
-def remove_target(target_id: int):
-    if not app.state.targets.remove(target_id):
+def remove_target(target_id: int, request: Request):
+    target = app.state.targets.pop(target_id)
+    if target is None:
         raise HTTPException(404, "Cible introuvable.")
     _apply_targets()
+    auth.audit_now(_who(request).get("username"), "cible.retrait", target_label=target.label,
+                   participant_id=_target_pid(target), details={"designee_par": target.created_by})
     return {"removed": True, "targets_count": len(app.state.targets)}
 
 
@@ -1310,11 +1629,30 @@ def target_photo(target_id: int):
 
 
 @app.post("/target/clear")
-def clear_targets():
+def clear_targets(request: Request):
     """Retire toutes les cibles."""
-    removed = app.state.targets.clear()
+    removed = app.state.targets.clear_all()
     _apply_targets()
-    return {"cleared": True, "removed": removed}
+    if removed:
+        auth.audit_now(_who(request).get("username"), "cible.retrait_tout",
+                       details={"cibles": [t.label for t in removed]})
+    return {"cleared": True, "removed": len(removed)}
+
+
+@app.post("/api/targets/{target_id}/validate")
+def validate_target(target_id: int, request: Request):
+    """Principe des quatre yeux : un second opérateur confirme la désignation, le suivi commence."""
+    who = _who(request).get("username")
+    try:
+        target = app.state.targets.validate(target_id, who)
+    except KeyError:
+        raise HTTPException(404, "Cible introuvable.")
+    except TargetValidationError as exc:
+        raise HTTPException(409, str(exc))
+    _apply_targets()
+    auth.audit_now(who, "cible.validation", target_label=target.label, participant_id=_target_pid(target),
+                   motif=target.motif, details={"designee_par": target.created_by})
+    return {"validated": True, "target_id": target.id}
 
 
 # ---------- Vidéo & temps réel ----------
@@ -1331,6 +1669,9 @@ def video_cam(cam_id: str):
 
 @app.websocket("/ws/live")
 async def ws_live(ws: WebSocket):
+    if current_operator(ws) is None:
+        await ws.close(code=1008)                  # pas de session : refus avant même d'accepter
+        return
     await ws.accept()
     try:
         while True:
@@ -1365,6 +1706,9 @@ async def ws_video(ws: WebSocket):
     Le serveur répond par des messages binaires :  1 octet = longueur de l'identifiant caméra,
     l'identifiant en UTF-8, puis l'image JPEG.
     """
+    if current_operator(ws) is None:
+        await ws.close(code=1008)
+        return
     await ws.accept()
     cams = app.state.cams
     sub = {"cams": [], "annotations": True, "fps": 10.0}

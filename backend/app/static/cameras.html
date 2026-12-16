@@ -182,11 +182,16 @@
     if(!confirm("Retirer " + t.label + " ?")) return;
     await fetch("/targets/" + encodeURIComponent(t.id), { method: "DELETE" });
   }
+  async function validateTarget(t){
+    const res = await fetch("/api/targets/" + encodeURIComponent(t.id) + "/validate", { method: "POST" });
+    if(!res.ok){ const j = await res.json().catch(() => ({})); alert(typeof j.detail === "string" ? j.detail : "Validation impossible."); }
+    loadTargets();
+  }
   async function loadTargets(){
     try{
       const res = await fetch("/targets");
       if(res.ok){
-        TargetsView.render(targetsBox, await res.json(), { onRemove: removeTarget });
+        TargetsView.render(targetsBox, await res.json(), { onRemove: removeTarget, onValidate: validateTarget });
         TargetsView.updateLive(targetsBox, targets, cameraMeta);
       }
     }catch(e){ console.error("Liste des cibles indisponible", e); }

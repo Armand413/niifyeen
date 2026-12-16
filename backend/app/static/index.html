@@ -69,6 +69,21 @@
         <div class="card-desc">Chaque envoi ajoute une cible (plusieurs photos de la même personne la rendent plus stable). Les cibles déjà définies sont conservées. À visualiser sur /cameras.</div>
       </div>
       <div class="card-body">
+        <fieldset class="target-panel" aria-label="Motif et durée de la désignation">
+          <legend>Motif et durée (obligatoires pour toute nouvelle cible)</legend>
+          <label for="tpMotif">Motif de la désignation</label>
+          <textarea id="tpMotif" maxlength="500" rows="2" placeholder="Ex. : enfant de 6 ans signalé perdu par sa mère à l'entrée du site, 14 h 10"></textarea>
+          <div class="actions">
+            <label>Durée du suivi
+              <select id="tpDuree">
+                <option value="30">30 minutes</option><option value="60">1 heure</option>
+                <option value="120" selected>2 heures</option><option value="240">4 heures</option>
+                <option value="480">8 heures</option><option value="1440">24 heures</option>
+              </select></label>
+          </div>
+          <div class="hint">Le motif, votre identifiant et l'heure sont inscrits au journal d'audit. À l'échéance, la cible est retirée
+            automatiquement.</div>
+        </fieldset>
         <fieldset class="target-panel" aria-label="Choisir une personne enrôlée comme cible">
           <legend>Suivre une personne déjà enrôlée</legend>
           <div class="actions">
@@ -222,8 +237,15 @@
     try{
       const res = await fetch("/targets");
       if (!res.ok) throw new Error();
-      TargetsView.render(targetsBox, await res.json(), { openProfiles: true, live: false, onRemove: removeTarget });
+      TargetsView.render(targetsBox, await res.json(), { openProfiles: true, live: false, onRemove: removeTarget,
+                                                             onValidate: validateTarget });
     }catch(e){ targetsBox.textContent = "Liste des cibles indisponible."; }
+  }
+  async function validateTarget(t){
+    const res = await fetch("/api/targets/" + encodeURIComponent(t.id) + "/validate", { method: "POST" });
+    const j = await res.json().catch(() => ({}));
+    showSearchMessage(res.ok ? t.label + " validée : le suivi commence." : (typeof j.detail === "string" ? j.detail : "Validation impossible."));
+    loadTargets();
   }
   async function removeTarget(t){
     if (!confirm("Retirer " + t.label + " ?")) return;
@@ -233,7 +255,8 @@
   }
   loadTargets();
   TargetsPanel.init({ pick: "tpPick", add: "tpAdd", max: "tpMax", apply: "tpApply", save: "tpSave", resume: "tpResume",
-                      forget: "tpForget", status: "tpStatus", session: "tpSession" }, loadTargets);
+                      forget: "tpForget", status: "tpStatus", session: "tpSession",
+                      motif: "tpMotif", duree: "tpDuree" }, loadTargets);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) loadTargets(); });
 
   searchFiles.addEventListener("change", () => {
@@ -258,6 +281,8 @@
     e.preventDefault();
     searchResult.style.display = "none";
     const fd = new FormData(e.target);
+    fd.set("motif", document.getElementById("tpMotif").value);
+    fd.set("duree_min", document.getElementById("tpDuree").value);
     const res = await fetch("/search/by-image", { method:"POST", body: fd });
     const j = await res.json();
     if (!res.ok) { showSearchMessage(typeof j.detail === "string" ? j.detail : "Ajout impossible."); return; }
