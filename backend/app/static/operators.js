@@ -23,6 +23,7 @@
   }
   function when(iso) { return iso ? new Date(iso).toLocaleString() : "—"; }
   var ROLE = { admin: "Administrateur", operateur: "Opérateur" };
+  var meName = null;
 
   // ---- mot de passe ----------------------------------------------------------------------------
   document.getElementById("pwForm").addEventListener("submit", function (e) {
@@ -55,7 +56,8 @@
           call("PUT", "/api/operators/" + o.id, { role: o.role === "admin" ? "operateur" : "admin" }).then(loadAll)
             .catch(function (err) { Shell.toast(err.message, "warning"); });
         });
-        actions.append(toggle, role);
+        if (o.username === meName) actions.appendChild(el("span", "Votre compte", "muted"));
+        else actions.append(toggle, role);
         tr.appendChild(actions);
         body.appendChild(tr);
       });
@@ -109,6 +111,7 @@
 
   call("GET", "/api/auth/status").then(function (s) {
     var me = s.operator || {};
+    meName = me.username || null;
     document.getElementById("me").textContent = (me.username || "?") + " · " + (ROLE[me.role] || "");
     var admin = me.role === "admin";
     document.getElementById("adminOnly").hidden = !admin;

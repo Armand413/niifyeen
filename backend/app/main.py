@@ -254,7 +254,8 @@ async def _require_login(request, call_next):
     if op is None:
         wants_page = request.method == "GET" and "text/html" in request.headers.get("accept", "")
         if wants_page:
-            return RedirectResponse("/login?next=" + path if path not in ("/", "") else "/login", status_code=303)
+            from urllib.parse import quote
+            return RedirectResponse("/login?next=" + quote(path or "/", safe="/"), status_code=303)
         return JSONResponse({"detail": "Connexion requise."}, status_code=401)
     request.state.operator = op
     return await call_next(request)
@@ -340,6 +341,8 @@ def auth_setup(body: LoginIn, request: Request):
             op = auth.create_operator(db, body.username, body.password, "admin", created_by="installation")
         except auth.AuthError as exc:
             raise _auth_http(exc)
+        op.last_login = utcnow()
+        db.commit()
         token = auth.SESSIONS.create(op)
         out = {"username": op.username, "role": op.role}
     finally:

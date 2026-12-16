@@ -194,7 +194,11 @@ SESSIONS = SessionStore()
 
 
 class LoginLimiter:
-    """Compte les échecs par clé (adresse IP, identifiant) et bloque la clé quand le seuil est atteint."""
+    """Compte les échecs par clé et bloque la clé quand le seuil est atteint.
+
+    Clés : « user:<identifiant> » (seuil LOGIN_MAX_FAILURES) et « ip:<adresse> » (seuil 4 fois plus haut, pour freiner
+    quelqu'un qui essaie plusieurs identifiants). L'adresse locale n'est pas comptée : l'application principale n'écoute
+    que sur 127.0.0.1, donc tous les opérateurs ont la même adresse et un seul se tromper bloquerait tout le monde."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -203,13 +207,17 @@ class LoginLimiter:
     def _window(self) -> float:
         return config.LOGIN_LOCK_MINUTES * 60.0
 
+    @staticmethod
+    def _limit(key: str) -> int:
+        return config.LOGIN_MAX_FAILURES * (4 if key.startswith("ip:") else 1)
+
     def blocked(self, *keys: str) -> bool:
         now = time.time()
         with self._lock:
             for key in keys:
                 recent = [t for t in self._fails.get(key, []) if now - t < self._window()]
                 self._fails[key] = recent
-                if len(recent) >= config.LOGIN_MAX_FAILURES:
+                if len(recent) >= self._limit(key):
                     return True
         return False
 
@@ -234,7 +242,7 @@ LIMITER = LoginLimiter()
 
 def login(db, username: str, password: str, client_ip: str) -> Operator:
     name = (username or "").strip().lower()[:64]
-    keys = (f"ip:{client_ip}", f"user:{name}")
+    keys = (f"user:{name}",) if client_ip in ("127.0.0.1", "::1") else (f"user:{name}", f"ip:{client_ip}")
     if LIMITER.blocked(*keys):
         audit(db, name or None, "connexion.bloquee", details={"ip": client_ip})
         raise AuthError(f"Trop d'essais. Réessayez dans {config.LOGIN_LOCK_MINUTES} minutes.", 429)
@@ -315,14 +323,20 @@ def list_audit(db, limit: int = 100, before_id: Optional[int] = None, action: st
     return [entry_out(e) for e in q.order_by(AuditEntry.id.desc()).limit(limit).all()]
 
 
+def _csv_cell(value) -> str:
+    """Neutralise les formules : une cellule qui commence par = + - @ serait exécutée par un tableur."""
+    text_ = "" if value is None else str(value)
+    return "'" + text_ if text_[:1] in ("=", "+", "-", "@", "\t", "\r") else text_
+
+
 def audit_csv(db) -> str:
     buf = io.StringIO()
     w = csv.writer(buf, delimiter=";")
     w.writerow(["id", "date_utc", "operateur", "action", "cible", "personne_id", "motif", "details"])
     for e in db.query(AuditEntry).order_by(AuditEntry.id).yield_per(500):
-        w.writerow([e.id, to_iso_utc(e.created_at) if e.created_at else "", e.operator or "",
-                    ACTION_LABELS.get(e.action, e.action), e.target_label or "",
-                    e.participant_id or "", e.motif or "", e.details or ""])
+        w.writerow([e.id, to_iso_utc(e.created_at) if e.created_at else "", _csv_cell(e.operator),
+                    ACTION_LABELS.get(e.action, e.action), _csv_cell(e.target_label),
+                    e.participant_id or "", _csv_cell(e.motif), _csv_cell(e.details)])
     return buf.getvalue()
 
 

@@ -170,7 +170,30 @@ class AuthApiTests(unittest.TestCase):
             self.assertEqual(self.login("faisal", "mauvais-mot-de-passe").status_code, 401)
         self.assertEqual(self.login("faisal").status_code, 429)       # même le bon mot de passe est bloqué
         self.assertIn(("faisal", "connexion.bloquee"), self.audit_actions())
-        self.assertEqual(self.login("inconnu", "x" * 12).status_code, 429)   # même adresse : bloquée aussi
+        self.assertEqual(self.login("inconnu", "x" * 12).status_code, 401)   # les autres comptes ne sont pas bloqués
+
+    def test_one_address_trying_many_accounts_is_blocked(self):
+        self.setup_admin()
+        for i in range(config.LOGIN_MAX_FAILURES * 4):
+            self.login(f"compte{i}", "mauvais-mot-de-passe")
+        self.assertEqual(self.login("faisal").status_code, 429)
+
+    def test_local_address_is_never_blocked_as_a_whole(self):
+        s = SessionLocal()
+        try:
+            auth.create_operator(s, "faisal", PASSWORD, "admin")
+            auth.create_operator(s, "awa", PASSWORD)
+            for _ in range(config.LOGIN_MAX_FAILURES + 1):
+                with self.assertRaises(auth.AuthError):
+                    auth.login(s, "awa", "mauvais-mot-de-passe", "127.0.0.1")
+            self.assertEqual(auth.login(s, "faisal", PASSWORD, "127.0.0.1").username, "faisal")
+        finally:
+            s.close()
+
+    def test_csv_export_neutralises_formulas(self):
+        self.setup_admin()
+        self.photo_target(motif="=HYPERLINK(\"http://x\";\"clic\") recherche urgente")
+        self.assertIn("'=HYPERLINK", self.client.get("/api/audit.csv").text)
 
     def test_unknown_user_and_wrong_password_get_the_same_answer(self):
         self.setup_admin()
