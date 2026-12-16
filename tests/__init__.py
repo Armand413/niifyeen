@@ -1,7 +1,8 @@
 """Prépare l'environnement de test *avant* tout import de ``backend.app``.
 
 - la base SQLite est un fichier temporaire (jamais ``niifyeen.db``) ;
-- ``ultralytics`` est remplacé par un faux module : les tests ne chargent pas YOLO.
+- ``ultralytics`` est remplacé par un faux module : les tests ne chargent pas YOLO ;
+- les variables ``NIIFYEEN_*`` déjà présentes dans la session sont ignorées.
 
 Lancer les tests avec :  python -m unittest discover -s tests -t . -v
 """
@@ -11,6 +12,11 @@ import shutil
 import sys
 import tempfile
 import types
+
+# Les tests partent toujours des réglages par défaut : on ignore toute variable NIIFYEEN_* laissée dans la
+# session (par exemple par lancer.ps1, qui ouvre la boîte de réception au réseau local).
+for _name in [k for k in os.environ if k.startswith("NIIFYEEN_")]:
+    del os.environ[_name]
 
 _TMP = tempfile.mkdtemp(prefix="niifyeen-tests-")
 atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
