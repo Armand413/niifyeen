@@ -86,7 +86,7 @@ Sur Windows, si la compilation échoue avec « different roots » (projet sur `D
 .\venv\Scripts\python.exe -B -m unittest discover -s tests -t . -v
 ```
 
-582 tests, sans caméra ni modèle : suivi des cibles, identité des personnes suivies, alertes et envoi aux autorités, boîte de réception (HTTPS, jeton, limite d'essais), connexion des opérateurs, journal d'audit, motif et durée des cibles, validation à deux, migrations de base de données, API, validation des entrées. Un test vérifie aussi qu'aucune page n'utilise `innerHTML`. L'application Android a ses propres tests (`cd appli; flutter test`) pour la lecture du lien et des alertes.
+584 tests, sans caméra ni modèle : suivi des cibles, identité des personnes suivies, alertes et envoi aux autorités, boîte de réception (HTTPS, jeton, limite d'essais), connexion des opérateurs, journal d'audit, motif et durée des cibles, validation à deux, migrations de base de données, API, validation des entrées. Un test vérifie aussi qu'aucune page n'utilise `innerHTML`. L'application Android a ses propres tests (`cd appli; flutter test`) pour la lecture du lien et des alertes.
 
 ## Choix de conception
 

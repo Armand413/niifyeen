@@ -12,6 +12,60 @@ from .vision import detect_faces_safe, cosine_similarity
 from .reid import GlobalReId
 
 
+class FrameReader:
+    """Lit la caméra en continu dans son propre thread et ne garde que la DERNIÈRE image.
+
+    Sans lui, l'analyse (YOLO + visages, lente sur processeur) lisait les images une par une pendant que le pilote de
+    la webcam ou le flux réseau en accumulait d'autres : l'image analysée avait alors plusieurs secondes de retard,
+    retard qui grandissait jusqu'à remplir le tampon. Ici, les images que l'analyse n'a pas le temps de traiter sont
+    simplement remplacées par la suivante : l'image traitée a au plus le retard d'une analyse.
+    """
+
+    def __init__(self, cap, name: str = "camera"):
+        self.cap = cap
+        self._cond = threading.Condition()
+        self._ok = False
+        self._frame = None
+        self._seq = 0
+        self._ts = 0.0
+        self.reads = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=f"lecture-{name}", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                ok, frame = self.cap.read()
+            except Exception:
+                ok, frame = False, None
+            self.reads += 1
+            with self._cond:
+                self._ok = bool(ok) and frame is not None
+                self._frame = frame if self._ok else None
+                self._seq += 1
+                self._ts = time.time()
+                self._cond.notify_all()
+            if not ok:
+                self._stop.wait(0.05)        # flux coupé : ne pas tourner à vide
+
+    def latest(self, after_seq: int, timeout: float):
+        """Attend une image plus récente que ``after_seq`` (au plus ``timeout`` s).
+        Renvoie (seq, ok, image, horodatage) ; seq == after_seq si rien de nouveau n'est arrivé."""
+        with self._cond:
+            if self._seq <= after_seq:
+                self._cond.wait(timeout)
+            return self._seq, self._ok, self._frame, self._ts
+
+    def stop(self):
+        """Arrête la lecture et attend la fin du thread (à faire AVANT de libérer la capture)."""
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=5.0)
+
+
 class PersonPipeline:
     def __init__(
         self,
@@ -55,6 +109,9 @@ class PersonPipeline:
         self.running = False
         self.thread: Optional[threading.Thread] = None
         self.cap: Optional[cv2.VideoCapture] = None
+        self._reader: Optional[FrameReader] = None
+        self._reader_seq: int = 0
+        self.frame_delay_ms: float = 0.0       # retard entre la capture d'une image et la fin de son analyse
 
         self.latest_jpeg: Optional[bytes] = None          # image annotée (cadres, noms)
         self.latest_jpeg_raw: Optional[bytes] = None      # image sans annotations (encodée seulement si demandée)
@@ -134,7 +191,13 @@ class PersonPipeline:
         self._release_cap()
         self.latest_events = []
 
+    def _stop_reader(self):
+        reader, self._reader = self._reader, None
+        if reader is not None:
+            reader.stop()
+
     def _release_cap(self):
+        self._stop_reader()                  # le thread de lecture doit s'arrêter avant la libération
         cap, self.cap = self.cap, None
         if cap is not None:
             try:
@@ -180,6 +243,7 @@ class PersonPipeline:
             "status": status,
             "fps": round(self._fps, 1) if online else 0.0,
             "latency_ms": round(self._proc_ms) if online else None,
+            "delay_ms": round(self.frame_delay_ms) if online and self.frame_delay_ms else None,   # capture -> image affichée
             "persons": len(self.latest_events) if online else 0,
             "width": self.source_size[0], "height": self.source_size[1],
             "age_sec": round(now - self.last_frame_ts, 1) if self.last_frame_ts else None,
@@ -254,6 +318,10 @@ class PersonPipeline:
                     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
                 except Exception:
                     pass
+            try:
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # pas d'images en attente dans le pilote (ignoré s'il ne sait pas)
+            except Exception:
+                pass
 
             ok, frame = cap.read()
             if ok and frame is not None:
@@ -433,7 +501,22 @@ class PersonPipeline:
                     continue
                 last_ok = time.time()
 
-            ok, frame_full = self.cap.read()
+            if self._reader is None or self._reader.cap is not self.cap:
+                self._stop_reader()
+                self._reader = FrameReader(self.cap, self.camera_id)
+                self._reader_seq = 0
+            seq, ok, frame_full, captured_at = self._reader.latest(self._reader_seq, timeout=0.5)
+            if seq == self._reader_seq:
+                # Rien de nouveau (caméra lente ou figée) : on attend, sans afficher d'erreur trop tôt.
+                if time.time() - last_ok > self.reconnect_after_sec:
+                    print(f"[{self.camera_id}] plus d'image, tentative de reconnexion")
+                    self.latest_events = []
+                    self._placeholder(f"{self.camera_id}: frame introuvable")
+                    self.reconnects += 1
+                    self._last_publish = 0.0
+                    self._release_cap()
+                continue
+            self._reader_seq = seq
             if not ok or frame_full is None:
                 # Plus d'image : ne pas laisser d'anciens événements affichés.
                 self.latest_events = []
@@ -449,22 +532,17 @@ class PersonPipeline:
 
             last_ok = time.time()
             self._process_frame(frame_full)
+            self.frame_delay_ms = self._smooth(self.frame_delay_ms, (time.time() - captured_at) * 1000.0)
             self._throttle(last_ok)
+        self._stop_reader()
 
     def _throttle(self, started: float):
-        """Limite la cadence de traitement. Pendant l'attente, les images de la caméra sont *lues et jetées* :
-        sans cela, une caméra réseau accumulerait un retard croissant dans son tampon."""
+        """Limite la cadence de traitement. Pendant l'attente, le thread de lecture continue de remplacer l'image
+        par la plus récente : aucun retard ne s'accumule."""
         if not self.process_fps:
             return
         deadline = started + 1.0 / self.process_fps
-        while self.running and time.time() < deadline:
-            cap = self.cap
-            grab = getattr(cap, "grab", None)
-            if grab is None:
-                self._stop_evt.wait(max(0.0, deadline - time.time()))
-                return
-            if not grab():
-                return                        # flux interrompu : la boucle principale s'en occupe
+        self._stop_evt.wait(max(0.0, deadline - time.time()))
 
     def _process_frame(self, frame_full):
         started = time.perf_counter()
