@@ -56,7 +56,11 @@
     $("lanToggle").disabled = !!state.inbox.lan_forced;   // imposé par NIIFYEEN_INBOX_HOST : se change au lancement
     var ips = (state.inbox.lan_ips || []).join(", ");
     $("lanNote").textContent = state.inbox.lan_open
-      ? "Boîte de réception ouverte au réseau local (port " + state.inbox.port + "). Le lien secret est le seul contrôle d'accès, et la connexion n'est pas chiffrée : utilisez un réseau isolé ou de confiance." +
+      ? "Boîte de réception ouverte au réseau local (port " + state.inbox.port + "). " +
+        (state.inbox.tls
+          ? "Connexion chiffrée (HTTPS). Le certificat est propre à ce poste : un navigateur affichera un avertissement la première fois, " +
+            "l'application Android vérifie elle-même l'empreinte contenue dans le lien. Le lien reste un secret : ne le transmettez qu'à l'autorité concernée."
+          : "Attention : connexion NON chiffrée (module « cryptography » absent ou HTTPS désactivé). Utilisez un réseau isolé ou de confiance.") +
         (ips ? " Adresses de cet ordinateur : " + ips + ". Le lien utilise la première ; si le téléphone ne se connecte pas, essayez les autres." : "")
       : "Attention : la boîte de réception n'est joignable que depuis cet ordinateur, donc les liens en 127.0.0.1 ne marcheront pas sur un téléphone. Relancez le serveur avec lancer.bat (ou NIIFYEEN_INBOX_HOST=0.0.0.0)" +
         (state.inbox.lan_ip ? ". Adresse de cet ordinateur sur le réseau : " + state.inbox.lan_ip + "." : ".");

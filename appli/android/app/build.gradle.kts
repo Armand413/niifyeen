@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "com.example.appli"
+    namespace = "bf.niifyeen.alertes"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -17,7 +17,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.example.appli"
+        applicationId = "bf.niifyeen.alertes"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

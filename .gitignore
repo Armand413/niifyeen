@@ -24,7 +24,15 @@ models_insightface/
 cameras.json
 .env
 
+# Certificat et clé privée HTTPS de la boîte de réception (propres à chaque poste)
+certs/
+
 # Enregistrements vidéo (visages) : ne JAMAIS les versionner
 recordings/
 *.nyr
 cartes-locales/
+
+# Archives et fichiers de travail (ne pas versionner : utiliser les « Releases » GitHub pour les livrables)
+*.zip
+tmp/
+output/

@@ -347,15 +347,14 @@ class ProcessingRateTests(unittest.TestCase):
         cam.stop()
         return cam, cap
 
-    def test_without_a_limit_every_image_is_processed(self):
+    def test_without_a_limit_images_are_processed_continuously(self):
         cam, cap = self.run_for(0.6, None)
         self.assertGreater(cam.frame_seq, 20)
-        self.assertEqual(cap.grabs, 0)
 
     def test_the_limit_reduces_processing_and_drops_the_extra_images(self):
         cam, cap = self.run_for(1.2, 5)
         self.assertTrue(2 <= cam.frame_seq <= 9, cam.frame_seq)             # ~5 images traitées par seconde
-        self.assertGreater(cap.grabs, cam.frame_seq * 4)                    # les autres sont lues puis jetées (pas de retard)
+        self.assertGreater(cap.reads, cam.frame_seq * 4)                    # les autres sont lues puis remplacées (pas de retard)
 
     def test_a_capture_without_grab_still_respects_the_limit(self):
         class NoGrab:
@@ -546,3 +545,71 @@ class AnalyticsInputsTests(unittest.TestCase):
         cam._process_frame(scene)
         self.assertGreater(cam.frame_stats["std"], 100)
         self.assertNotEqual(cam.frame_stats["crc"], first["crc"])
+
+
+class BufferedCap:
+    """Webcam réaliste : elle produit 50 images/s qu'on les lise ou non, et ``read`` rend la plus ancienne non lue
+    (comme le tampon d'un pilote ou d'un flux réseau). Chaque image porte son numéro."""
+    PERIOD = 0.02
+
+    def __init__(self):
+        self.t0 = time.time(); self.next = 1; self.released = False
+
+    def produced(self):
+        return int((time.time() - self.t0) / self.PERIOD)
+
+    def read(self):
+        if self.released:
+            raise AssertionError("lecture après libération")
+        while self.produced() < self.next:
+            time.sleep(0.002)
+        n, self.next = self.next, self.next + 1
+        img = np.zeros((72, 128, 3), dtype=np.uint8)
+        img[0, 0, 0] = n % 256
+        img[0, 0, 1] = n // 256
+        return True, img
+
+    def release(self): self.released = True
+
+
+def frame_number(frame):
+    return int(frame[0, 0, 0]) + 256 * int(frame[0, 0, 1])
+
+
+class LatestFrameTests(unittest.TestCase):
+    """Quand l'analyse est plus lente que la caméra, on analyse toujours l'image la plus récente (pas de retard
+    qui s'accumule dans le tampon de la caméra)."""
+
+    def test_slow_analysis_always_gets_a_recent_image(self):
+        with mock.patch.object(pp, "YOLO", FakeYolo):
+            cam = pp.PersonPipeline(source=0, camera_id="lent", out_size=(64, 36))
+        cap = BufferedCap()
+        lags = []
+        real = cam._process_frame
+
+        def slow_process(frame):
+            lags.append(cap.produced() - frame_number(frame))   # images produites depuis celle qu'on analyse
+            time.sleep(0.2)                                     # analyse 10 fois plus lente que la caméra
+            real(frame)
+
+        cam._process_frame = slow_process
+        cam._try_open = lambda: setattr(cam, "cap", cap) or True
+        cam.start()
+        time.sleep(1.6)
+        cam.stop()
+        self.assertGreaterEqual(len(lags), 5)
+        # Lecture image par image : le retard grandirait d'environ 10 images à chaque analyse (40, 50, 60...).
+        self.assertTrue(all(lag <= 3 for lag in lags), lags)
+        self.assertTrue(cap.released)
+
+    def test_reader_keeps_only_the_latest_image_and_stops_cleanly(self):
+        cap = BufferedCap()
+        reader = pp.FrameReader(cap, "test")
+        time.sleep(0.3)
+        seq, ok, frame, ts = reader.latest(0, timeout=1.0)
+        self.assertTrue(ok)
+        self.assertGreater(seq, 5)
+        self.assertLessEqual(cap.produced() - frame_number(frame), 3)
+        reader.stop()
+        cap.release()                                   # lèverait si le thread lisait encore
+        time.sleep(0.05)

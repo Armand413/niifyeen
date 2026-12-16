@@ -17,6 +17,8 @@ from backend.app import config, main
 from backend.app.db import (SessionLocal, Participant, EmbeddingRef, Detection, TargetMove, Event, Camera, Setting,
                             init_db, utcnow)
 
+MOTIF = "Recherche d'un enfant perdu signalé par sa mère"
+
 
 FakePipeline = FakeCamera
 
@@ -177,11 +179,11 @@ class ApiTests(unittest.TestCase):
     # ---- fiche de la cible -------------------------------------------------------
     def search(self):
         files = [("photos", ("t.png", io.BytesIO(png_bytes()), "image/png"))]
-        return self.client.post("/search/by-image", files=files)
+        return self.client.post("/search/by-image", files=files, data={"motif": MOTIF})
     # ---- cibles multiples ------------------------------------------------------
     def search(self, value=0, count=1):
         files = [("photos", (f"t{i}.png", io.BytesIO(png_bytes(value=value)), "image/png")) for i in range(count)]
-        return self.client.post("/search/by-image", files=files)
+        return self.client.post("/search/by-image", files=files, data={"motif": MOTIF})
 
     def use_pixel_faces(self):
         p = mock.patch.object(main, "_face_embedding", embedding_from_pixel)
@@ -812,7 +814,8 @@ class ApiTests(unittest.TestCase):
             msg = ws.receive_json()
         self.assertEqual([t["label"] for t in msg["targets"]], ["Cible 1", "Cible 2"])
         self.assertNotEqual(msg["targets_version"], v0)
-        self.assertEqual(set(msg["targets"][0]), {"id", "label", "color", "active", "camera_id", "score", "last_seen_ts", "path"})
+        self.assertEqual(set(msg["targets"][0]), {"id", "label", "color", "active", "camera_id", "score", "last_seen_ts", "path",
+                                                 "pending", "expires_at"})
 
 
 if __name__ == "__main__":

@@ -217,3 +217,32 @@ def camera_meta(cameras: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
             "view_range": cam.get("view_range"),
         }
     return meta
+
+
+# ---- Comptes opérateurs et encadrement des cibles ------------------------------------------------
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() not in ("0", "false", "non", "no", "off")
+
+
+# Connexion obligatoire pour l'application principale (à ne désactiver que pour les tests automatiques).
+AUTH_ENABLED = _env_bool("NIIFYEEN_AUTH", True)
+SESSION_HOURS = max(1, _env_int("NIIFYEEN_SESSION_HOURS", 8))           # durée d'une session sans activité
+LOGIN_MAX_FAILURES = max(3, _env_int("NIIFYEEN_LOGIN_MAX_FAILURES", 5))  # échecs tolérés avant blocage
+LOGIN_LOCK_MINUTES = max(1, _env_int("NIIFYEEN_LOGIN_LOCK_MINUTES", 15))
+PASSWORD_MIN_LENGTH = 10
+
+# Toute désignation de cible exige un motif écrit et a une durée de vie limitée : à l'échéance, la cible est retirée
+# automatiquement (et l'expiration est inscrite au journal d'audit).
+TARGET_MOTIF_MIN = 10
+TARGET_MOTIF_MAX = 500
+TARGET_DEFAULT_MINUTES = max(5, _env_int("NIIFYEEN_TARGET_DEFAULT_MINUTES", 120))
+TARGET_MAX_MINUTES = max(TARGET_DEFAULT_MINUTES, _env_int("NIIFYEEN_TARGET_MAX_MINUTES", 24 * 60))
+# Principe des quatre yeux : une cible n'est suivie qu'après validation par un *second* opérateur.
+TARGET_REQUIRE_VALIDATION = _env_bool("NIIFYEEN_TARGET_VALIDATION", False)
+
+# Boîte de réception des autorités en HTTPS (certificat auto-signé créé au premier démarrage, épinglé par l'application).
+INBOX_TLS = _env_bool("NIIFYEEN_INBOX_TLS", True)
+INBOX_CERT_DIR = Path(os.getenv("NIIFYEEN_CERT_DIR") or PROJECT_ROOT / "certs")

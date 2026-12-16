@@ -50,7 +50,7 @@ console.log(JSON.stringify(out));
 class PlanJsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        run = subprocess.run([NODE, "-e", SCRIPT, str(PLAN_JS)], capture_output=True, text=True, timeout=30)
+        run = subprocess.run([NODE, "-e", SCRIPT, str(PLAN_JS)], capture_output=True, text=True, encoding="utf-8", timeout=30)
         if run.returncode != 0:
             raise AssertionError(run.stderr)
         cls.r = json.loads(run.stdout)

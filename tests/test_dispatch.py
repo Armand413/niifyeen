@@ -1,3 +1,4 @@
+from pathlib import Path
 import json
 import unittest
 
@@ -232,6 +233,14 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def tok(token):
+    return {"X-Inbox-Token": token}
+
+
+def token_of(url):
+    return url.split("#t=", 1)[1].split("&", 1)[0]
+
+
 class InboxTests(DispatchBase):
     """Boîte de réception interne : lien secret par autorité, isolement, photos en mémoire, accusé de prise en charge."""
 
@@ -243,7 +252,7 @@ class InboxTests(DispatchBase):
         self.a = main_client.post("/api/authorities", json={"name": "Poste A", "x": 0.5, "y": 0.5}).json()
         self.b = main_client.post("/api/authorities", json={"name": "Poste B"}).json()
         self.main_client = main_client
-        self.ta, self.tb = (u["inbox_url"].rsplit("/a/", 1)[1] for u in (self.a, self.b))
+        self.ta, self.tb = (token_of(u["inbox_url"]) for u in (self.a, self.b))
 
     def send(self, photos=(("Gros plan de la cible", b"jpeg-bytes"),)):
         s = SessionLocal()
@@ -254,9 +263,48 @@ class InboxTests(DispatchBase):
         return row
 
     def test_wrong_or_missing_token_is_404_everywhere(self):
-        for path in ("/a/inconnu", "/a/inconnu/api/messages", "/a/inconnu/api/photo/1/0"):
+        for path in ("/api/messages", "/api/photo/1/0"):
+            self.assertEqual(self.client.get(path, headers=tok("inconnu")).status_code, 404, path)
             self.assertEqual(self.client.get(path).status_code, 404, path)
-        self.assertEqual(self.client.post("/a/inconnu/api/ack/1").status_code, 404)
+        self.assertEqual(self.client.post("/api/ack/1", headers=tok("inconnu")).status_code, 404)
+
+    def test_token_in_the_address_no_longer_gives_access(self):
+        self.assertEqual(self.client.get(f"/a/{self.ta}/api/messages").status_code, 404)
+        self.assertEqual(self.client.get("/api/messages", headers={"Authorization": "Bearer " + self.ta}).status_code, 200)
+
+    def test_link_keeps_the_token_after_the_hash(self):
+        url = self.a["inbox_url"]
+        self.assertIn("/a/#t=", url)
+        self.assertNotIn(self.ta, url.split("#", 1)[0])
+
+    def test_repeated_bad_tokens_block_the_address(self):
+        from backend.app import inbox
+        inbox.GUARD.clear()
+        self.addCleanup(inbox.GUARD.clear)
+        for i in range(inbox.GUARD.max_failures):
+            self.assertEqual(self.client.get("/api/messages", headers=tok(f"essai-{i}")).status_code, 404)
+        self.assertEqual(self.client.get("/api/messages", headers=tok(self.ta)).status_code, 429)
+
+    def test_https_certificate_and_pinned_link(self):
+        import ssl
+        import tempfile
+        from unittest import mock
+        from backend.app import config, inbox
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "INBOX_CERT_DIR", Path(tmp)), \
+                mock.patch.object(config, "INBOX_TLS", True):
+            cert, key = inbox.ensure_certificate()
+            self.assertTrue(cert.exists() and key.exists())
+            self.assertEqual(inbox.ensure_certificate(), (cert, key))            # créé une seule fois
+            ctx = ssl.create_default_context()
+            ctx.load_cert_chain(cert, key)                                       # paire valide pour uvicorn
+            fp = inbox.cert_fingerprint()
+            self.assertRegex(fp, "^[0-9a-f]{64}$")
+            link = inbox.inbox_link("JETON")
+            self.assertTrue(link.startswith("https://"))
+            self.assertTrue(link.endswith("/a/#t=JETON&fp=" + fp))
+        with mock.patch.object(config, "INBOX_TLS", False):
+            self.assertIsNone(inbox.ensure_certificate())
+            self.assertTrue(inbox.inbox_link("JETON").startswith("http://"))
 
     def test_only_reception_routes_exist(self):
         for path in ("/", "/api/cameras", "/api/authorities", "/people", "/docs", "/openapi.json", "/api/dispatches"):
@@ -264,33 +312,33 @@ class InboxTests(DispatchBase):
 
     def test_authority_sees_only_its_own_messages_and_photos(self):
         row = self.send()
-        mine = self.client.get(f"/a/{self.ta}/api/messages").json()
+        mine = self.client.get(f"/api/messages", headers=tok(self.ta)).json()
         self.assertEqual([m["id"] for m in mine["messages"]], [row["id"]])
         self.assertEqual(mine["messages"][0]["photos"], ["Gros plan de la cible"])
         self.assertEqual(mine["messages"][0]["camera_label"], "c1")
-        self.assertEqual(self.client.get(f"/a/{self.tb}/api/messages").json()["messages"], [])
-        self.assertEqual(self.client.get(f"/a/{self.ta}/api/photo/{row['id']}/0").content, b"jpeg-bytes")
-        self.assertEqual(self.client.get(f"/a/{self.tb}/api/photo/{row['id']}/0").status_code, 404)
-        self.assertEqual(self.client.get(f"/a/{self.ta}/api/photo/{row['id']}/5").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/messages", headers=tok(self.tb)).json()["messages"], [])
+        self.assertEqual(self.client.get(f"/api/photo/{row['id']}/0", headers=tok(self.ta)).content, b"jpeg-bytes")
+        self.assertEqual(self.client.get(f"/api/photo/{row['id']}/0", headers=tok(self.tb)).status_code, 404)
+        self.assertEqual(self.client.get(f"/api/photo/{row['id']}/5", headers=tok(self.ta)).status_code, 404)
 
     def test_acknowledge_only_own_message(self):
         row = self.send()
-        self.assertEqual(self.client.post(f"/a/{self.tb}/api/ack/{row['id']}").status_code, 404)
-        self.assertEqual(self.client.post(f"/a/{self.ta}/api/ack/{row['id']}").status_code, 200)
-        msg = self.client.get(f"/a/{self.ta}/api/messages").json()["messages"][0]
+        self.assertEqual(self.client.post(f"/api/ack/{row['id']}", headers=tok(self.tb)).status_code, 404)
+        self.assertEqual(self.client.post(f"/api/ack/{row['id']}", headers=tok(self.ta)).status_code, 200)
+        msg = self.client.get(f"/api/messages", headers=tok(self.ta)).json()["messages"][0]
         self.assertTrue(msg["acknowledged"])
 
     def test_delete_one_and_all_only_own_and_journal_keeps_them(self):
         r1, r2 = self.send(), self.send()
-        self.assertEqual(self.client.delete(f"/a/{self.tb}/api/messages/{r1['id']}").status_code, 404)
-        self.assertEqual(self.client.delete(f"/a/inconnu/api/messages/{r1['id']}").status_code, 404)
-        self.assertEqual(self.client.delete(f"/a/{self.ta}/api/messages/{r1['id']}").status_code, 200)
-        ids = [m["id"] for m in self.client.get(f"/a/{self.ta}/api/messages").json()["messages"]]
+        self.assertEqual(self.client.delete(f"/api/messages/{r1['id']}", headers=tok(self.tb)).status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/messages/{r1['id']}", headers=tok("inconnu")).status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/messages/{r1['id']}", headers=tok(self.ta)).status_code, 200)
+        ids = [m["id"] for m in self.client.get(f"/api/messages", headers=tok(self.ta)).json()["messages"]]
         self.assertEqual(ids, [r2["id"]])
-        self.assertEqual(self.client.get(f"/a/{self.ta}/api/photo/{r1['id']}/0").status_code, 404)
-        res = self.client.delete(f"/a/{self.ta}/api/messages").json()
+        self.assertEqual(self.client.get(f"/api/photo/{r1['id']}/0", headers=tok(self.ta)).status_code, 404)
+        res = self.client.delete(f"/api/messages", headers=tok(self.ta)).json()
         self.assertEqual(res["deleted"], 1)
-        self.assertEqual(self.client.get(f"/a/{self.ta}/api/messages").json()["messages"], [])
+        self.assertEqual(self.client.get(f"/api/messages", headers=tok(self.ta)).json()["messages"], [])
         journal = self.main_client.get("/api/dispatches").json()["dispatches"]
         self.assertEqual({d["id"] for d in journal}, {r1["id"], r2["id"]})
 
@@ -322,16 +370,17 @@ class InboxTests(DispatchBase):
 
     def test_disabled_authority_and_new_link(self):
         self.main_client.put(f"/api/authorities/{self.a['id']}", json={"enabled": False})
-        self.assertEqual(self.client.get(f"/a/{self.ta}/api/messages").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/messages", headers=tok(self.ta)).status_code, 404)
         self.main_client.put(f"/api/authorities/{self.a['id']}", json={"enabled": True})
-        self.assertEqual(self.client.get(f"/a/{self.ta}/api/messages").status_code, 200)
-        new = self.main_client.post(f"/api/authorities/{self.a['id']}/inbox-token").json()["inbox_url"].rsplit("/a/", 1)[1]
+        self.assertEqual(self.client.get(f"/api/messages", headers=tok(self.ta)).status_code, 200)
+        new = token_of(self.main_client.post(f"/api/authorities/{self.a['id']}/inbox-token").json()["inbox_url"])
         self.assertNotEqual(new, self.ta)
-        self.assertEqual(self.client.get(f"/a/{self.ta}/api/messages").status_code, 404)
-        self.assertEqual(self.client.get(f"/a/{new}/api/messages").status_code, 200)
+        self.assertEqual(self.client.get(f"/api/messages", headers=tok(self.ta)).status_code, 404)
+        self.assertEqual(self.client.get(f"/api/messages", headers=tok(new)).status_code, 200)
 
     def test_page_headers_and_no_cache(self):
-        r = self.client.get(f"/a/{self.ta}")
+        self.assertEqual(self.client.get("/a/").status_code, 200)
+        r = self.client.get(f"/a/{self.ta}")                     # ancien lien : même page, qui déplace le jeton
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.headers["cache-control"], "no-store")
         self.assertEqual(r.headers["referrer-policy"], "no-referrer")

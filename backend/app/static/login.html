@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="fr" data-theme="dark"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NiifYéén — Connexion</title>
+<script>
+  try { var t = JSON.parse(localStorage.getItem("niifyeen.theme")); if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t); } catch (e) {}
+</script>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+  .login-wrap{min-height:100vh;display:grid;place-items:center;padding:16px}
+  .login-card{width:min(420px,100%)}
+  .login-card h1{margin:0 0 4px;font-size:22px}
+  .login-card form{display:grid;gap:12px;margin-top:14px}
+  .login-error{color:var(--danger);font-size:13px;min-height:1em}
+</style>
+</head>
+<body class="app-body">
+<div class="login-wrap">
+  <section class="card login-card">
+    <h1>NiifYéén</h1>
+    <p class="muted" id="intro">Connectez-vous pour accéder au poste de supervision.</p>
+    <form id="form" novalidate>
+      <div class="field"><label for="user">Identifiant</label>
+        <input id="user" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required></div>
+      <div class="field"><label for="pass">Mot de passe</label>
+        <input id="pass" type="password" autocomplete="current-password" maxlength="200" required></div>
+      <div class="field" id="confirmField" hidden><label for="pass2">Confirmer le mot de passe</label>
+        <input id="pass2" type="password" autocomplete="new-password" maxlength="200"></div>
+      <p class="login-error" id="error" role="alert"></p>
+      <button class="btn primary" type="submit" id="submit">Se connecter</button>
+    </form>
+    <p class="muted" style="font-size:12px;margin-top:14px">Chaque action sur les cibles et les fiches est inscrite au journal d'audit
+      avec votre identifiant.</p>
+  </section>
+</div>
+<script src="/static/login.js"></script>
+</body></html>

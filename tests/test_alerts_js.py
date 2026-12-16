@@ -33,7 +33,7 @@ class AlertsLogicTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         done = subprocess.run([NODE, "-e", SCRIPT, str(STATIC / "alerts-logic.js"), str(STATIC / "shell.js")],
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, encoding="utf-8", timeout=30)
         assert done.returncode == 0, done.stderr
         cls.out = json.loads(done.stdout)
 

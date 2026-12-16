@@ -291,6 +291,32 @@ class Setting(Base):
     value = Column(Text, nullable=True)
 
 
+class Operator(Base):
+    """Compte d'un opérateur du poste de commandement. Le mot de passe n'est jamais stocké : seulement son empreinte PBKDF2."""
+    __tablename__ = "operators"
+    id = Column(Integer, primary_key=True)
+    username = Column(String, nullable=False, unique=True)
+    password_hash = Column(String, nullable=False)
+    role = Column(String, nullable=False, default="operateur")     # admin | operateur
+    active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=utcnow)
+    last_login = Column(DateTime, nullable=True)
+
+
+class AuditEntry(Base):
+    """Journal d'audit : qui a fait quoi, quand et pourquoi. Aucune route ne permet de le modifier ni de le supprimer,
+    et la purge de rétention ne le touche pas (c'est la trace que l'on présente en cas de contrôle)."""
+    __tablename__ = "audit_log"
+    id = Column(Integer, primary_key=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
+    operator = Column(String, nullable=True)              # identifiant de l'opérateur (ou « système »)
+    action = Column(String, nullable=False, index=True)   # ex. cible.designation, cible.retrait, connexion.echec
+    target_label = Column(String, nullable=True)
+    participant_id = Column(Integer, nullable=True)
+    motif = Column(Text, nullable=True)
+    details = Column(Text, nullable=True)                 # JSON
+
+
 # Colonnes ajoutées après la première version du schéma : table -> {colonne: type SQL}.
 _ADDED_COLUMNS = {
     "detections": {

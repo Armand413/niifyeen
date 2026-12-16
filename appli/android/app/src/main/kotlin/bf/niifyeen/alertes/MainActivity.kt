@@ -1,4 +1,4 @@
-package com.example.appli
+package bf.niifyeen.alertes
 
 import io.flutter.embedding.android.FlutterActivity
 

@@ -117,8 +117,44 @@
     { href: "/admin/cameras", icon: "camera", label: "Gestion des caméras", key: "admin-cameras" },
     { href: "/", icon: "users", label: "Cibles et personnes", key: "home" },
     { href: "/cameras", icon: "route", label: "Plan et cheminement", key: "cameras" },
-    { href: "/history", icon: "history", label: "Historique", key: "history" }
+    { href: "/history", icon: "history", label: "Historique", key: "history" },
+    { href: "/operators", icon: "list", label: "Comptes et journal", key: "operators" }
   ];
+
+  // ---- session : sans connexion valide, toute page renvoie vers l'écran de connexion -------------------------
+  if (typeof root.fetch === "function" && !root.__niifyeenFetch) {
+    var nativeFetch = root.fetch.bind(root);
+    root.__niifyeenFetch = true;
+    root.fetch = function () {
+      return nativeFetch.apply(null, arguments).then(function (res) {
+        if (res.status === 401 && root.location && root.location.pathname !== "/login") {
+          root.location.href = "/login?next=" + encodeURIComponent(root.location.pathname + root.location.search);
+        }
+        return res;
+      });
+    };
+  }
+
+  function mountUser(side) {
+    if (typeof fetch !== "function") return;
+    fetch("/api/auth/status").then(function (r) { return r.ok ? r.json() : null; }).then(function (s) {
+      if (!s || !s.auth_enabled || !s.operator) return;
+      var box = document.createElement("div"); box.className = "side-status";
+      var who = document.createElement("span"); who.className = "label";
+      who.textContent = s.operator.username + (s.operator.role === "admin" ? " (admin)" : "");
+      box.append(icon("user"), who);
+      var out = document.createElement("button");
+      out.type = "button"; out.className = "side-btn"; out.title = "Se déconnecter";
+      var outLabel = document.createElement("span"); outLabel.className = "label"; outLabel.textContent = "Se déconnecter";
+      out.append(icon("power"), outLabel);
+      out.addEventListener("click", function () {
+        fetch("/api/auth/logout", { method: "POST" }).then(function () { root.location.href = "/login"; });
+      });
+      var anchor = document.getElementById("themeBtn");
+      side.insertBefore(box, anchor);
+      side.insertBefore(out, anchor);
+    }).catch(function () { /* hors ligne : rien à afficher */ });
+  }
 
   function mount(options) {
     options = options || {};
@@ -180,6 +216,7 @@
       prefs.set("sidebarCollapsed", next);
     });
     side.appendChild(collapse);
+    mountUser(side);
     watchAlerts();
     return side;
   }

@@ -3,33 +3,96 @@
 Second petit serveur, distinct de l'application principale : il ne sert que les pages de réception et ne donne accès à rien d'autre
 (ni caméras, ni personnes, ni réglages). Chaque autorité a un lien secret qui lui est propre ; elle ne voit que ses messages.
 
-Par défaut le serveur n'écoute que sur cet ordinateur (127.0.0.1). Pour l'ouvrir aux appareils du réseau local, lancer avec
-NIIFYEEN_INBOX_HOST=0.0.0.0. La connexion est en HTTP simple : à utiliser sur un réseau isolé ou de confiance.
+Sécurité de la liaison :
+- le lien a la forme https://ADRESSE:8090/a/#t=JETON&fp=EMPREINTE. Le jeton est placé après le « # » : le navigateur ne
+  l'envoie jamais dans l'adresse demandée au serveur (il n'apparaît dans aucun journal). La page et l'application Android le
+  transmettent dans l'en-tête X-Inbox-Token ;
+- la connexion est chiffrée (HTTPS) avec un certificat créé sur ce poste au premier démarrage. Le certificat n'est signé par
+  aucune autorité de certification : l'application Android vérifie à la place son empreinte SHA-256 (paramètre fp du lien) ;
+- après trop de jetons invalides venant d'une même adresse, celle-ci est bloquée quelques minutes.
+
+Par défaut le serveur n'écoute que sur cet ordinateur (127.0.0.1). Pour l'ouvrir aux appareils du réseau local : case à cocher de
+la page « Autorités » ou NIIFYEEN_INBOX_HOST=0.0.0.0.
 """
+import hashlib
+import hmac
+import ipaddress
 import logging
 import socket
 import threading
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException, Response
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import config, dispatch
 from .db import Authority, SessionLocal
 
 log = logging.getLogger("niifyeen.inbox")
 STATIC = Path(__file__).resolve().parent / "static"
+TOKEN_HEADER = "x-inbox-token"
 HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex, nofollow",
            "X-Content-Type-Options": "nosniff", "Content-Security-Policy":
-           "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'"}
+           "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; "
+           "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"}
 
 
-def _authority_by_token(db, token: str) -> Authority:
-    if not token or len(token) > 100:
-        raise HTTPException(404)
-    row = db.query(Authority).filter(Authority.inbox_token == token).first()
+# ---- limitation des essais -------------------------------------------------------------------------
+class TokenGuard:
+    """Bloque une adresse IP qui accumule les jetons invalides (essais au hasard)."""
+
+    def __init__(self, max_failures: int = 20, window_sec: float = 600.0):
+        self.max_failures = max_failures
+        self.window_sec = window_sec
+        self._lock = threading.Lock()
+        self._fails: Dict[str, List[float]] = {}
+
+    def blocked(self, ip: str, now: Optional[float] = None) -> bool:
+        now = time.time() if now is None else now
+        with self._lock:
+            recent = [t for t in self._fails.get(ip, []) if now - t < self.window_sec]
+            if recent:
+                self._fails[ip] = recent
+            else:
+                self._fails.pop(ip, None)
+            return len(recent) >= self.max_failures
+
+    def fail(self, ip: str, now: Optional[float] = None) -> None:
+        with self._lock:
+            self._fails.setdefault(ip, []).append(time.time() if now is None else now)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._fails.clear()
+
+
+GUARD = TokenGuard()
+
+
+def _find_authority(db, token: str) -> Optional[Authority]:
+    """Comparaison à temps constant avec chaque jeton (il y a peu d'autorités)."""
+    found = None
+    for row in db.query(Authority).filter(Authority.inbox_token.isnot(None)).all():
+        if hmac.compare_digest(row.inbox_token.encode(), token.encode()):
+            found = row
+    return found
+
+
+def _authority(db, request: Request) -> Authority:
+    ip = request.client.host if request.client else "?"
+    if GUARD.blocked(ip):
+        raise HTTPException(429, "Trop d'essais : réessayez plus tard.")
+    token = (request.headers.get(TOKEN_HEADER) or "").strip()
+    if not token:
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+    row = _find_authority(db, token) if token and len(token) <= 100 else None
     if row is None or not row.enabled:
+        GUARD.fail(ip)
         raise HTTPException(404)               # même réponse pour « inconnu » et « désactivé » : rien à deviner
     return row
 
@@ -42,6 +105,8 @@ def build_app(get_meta: Optional[Callable[[], Dict[str, Any]]] = None) -> FastAP
         response = await call_next(request)
         for key, value in HEADERS.items():
             response.headers[key] = value
+        if request.url.scheme == "https":
+            response.headers["Strict-Transport-Security"] = "max-age=31536000"
         return response
 
     @app.get("/static/inbox.js")
@@ -52,20 +117,23 @@ def build_app(get_meta: Optional[Callable[[], Dict[str, Any]]] = None) -> FastAP
     def style():
         return Response((STATIC / "inbox.css").read_text(encoding="utf-8"), media_type="text/css")
 
-    @app.get("/a/{token}", response_class=HTMLResponse)
-    def page(token: str):
-        db = SessionLocal()
-        try:
-            _authority_by_token(db, token)
-        finally:
-            db.close()
-        return (STATIC / "inbox.html").read_text(encoding="utf-8")
+    def page_html():
+        return HTMLResponse((STATIC / "inbox.html").read_text(encoding="utf-8"))
 
-    @app.get("/a/{token}/api/messages")
-    def messages(token: str):
+    @app.get("/a/", response_class=HTMLResponse)
+    def page():
+        return page_html()                     # la page ne contient aucune donnée : le jeton est lu côté navigateur
+
+    @app.get("/a/{legacy_token}", response_class=HTMLResponse)
+    def legacy_page(legacy_token: str):
+        """Anciens liens (jeton dans l'adresse) : même page, qui déplace aussitôt le jeton après le « # »."""
+        return page_html()
+
+    @app.get("/api/messages")
+    def messages(request: Request):
         db = SessionLocal()
         try:
-            a = _authority_by_token(db, token)
+            a = _authority(db, request)
             meta = (get_meta() if get_meta else None) or {}
             msgs = dispatch.inbox_messages(db, a.id)
             for m in msgs:
@@ -76,11 +144,11 @@ def build_app(get_meta: Optional[Callable[[], Dict[str, Any]]] = None) -> FastAP
         finally:
             db.close()
 
-    @app.get("/a/{token}/api/photo/{dispatch_id}/{index}")
-    def photo(token: str, dispatch_id: int, index: int):
+    @app.get("/api/photo/{dispatch_id}/{index}")
+    def photo(dispatch_id: int, index: int, request: Request):
         db = SessionLocal()
         try:
-            a = _authority_by_token(db, token)
+            a = _authority(db, request)
             row = db.get(dispatch.Dispatch, dispatch_id)
             if row is None or row.authority_id != a.id:
                 raise HTTPException(404)
@@ -91,38 +159,100 @@ def build_app(get_meta: Optional[Callable[[], Dict[str, Any]]] = None) -> FastAP
             raise HTTPException(404)           # photo expirée (gardée en mémoire seulement) ou absente
         return Response(photos[index], media_type="image/jpeg")
 
-    @app.post("/a/{token}/api/ack/{dispatch_id}")
-    def ack(token: str, dispatch_id: int):
+    @app.post("/api/ack/{dispatch_id}")
+    def ack(dispatch_id: int, request: Request):
         db = SessionLocal()
         try:
-            a = _authority_by_token(db, token)
+            a = _authority(db, request)
             if not dispatch.acknowledge(db, a.id, dispatch_id):
                 raise HTTPException(404)
             return {"ok": True}
         finally:
             db.close()
 
-    @app.delete("/a/{token}/api/messages/{dispatch_id}")
-    def delete_one(token: str, dispatch_id: int):
+    @app.delete("/api/messages/{dispatch_id}")
+    def delete_one(dispatch_id: int, request: Request):
         db = SessionLocal()
         try:
-            a = _authority_by_token(db, token)
+            a = _authority(db, request)
             if not dispatch.hide_message(db, a.id, dispatch_id):
                 raise HTTPException(404)
             return {"ok": True}
         finally:
             db.close()
 
-    @app.delete("/a/{token}/api/messages")
-    def delete_all(token: str):
+    @app.delete("/api/messages")
+    def delete_all(request: Request):
         db = SessionLocal()
         try:
-            a = _authority_by_token(db, token)
+            a = _authority(db, request)
             return {"ok": True, "deleted": dispatch.hide_all(db, a.id)}
         finally:
             db.close()
 
     return app
+
+
+# ---- certificat HTTPS ------------------------------------------------------------------------------
+def cert_paths() -> Tuple[Path, Path]:
+    return config.INBOX_CERT_DIR / "inbox-cert.pem", config.INBOX_CERT_DIR / "inbox-key.pem"
+
+
+def ensure_certificate() -> Optional[Tuple[Path, Path]]:
+    """Crée (une fois) un certificat auto-signé pour la boîte de réception. None si HTTPS est désactivé ou impossible."""
+    if not config.INBOX_TLS:
+        return None
+    cert_file, key_file = cert_paths()
+    if cert_file.exists() and key_file.exists():
+        return cert_file, key_file
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+    except ImportError:
+        log.warning("Module « cryptography » absent : la boîte de réception reste en HTTP (pip install cryptography).")
+        return None
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "NiifYeen - boite de reception")])
+    alt: List[x509.GeneralName] = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+    for ip in lan_addresses():
+        try:
+            alt.append(x509.IPAddress(ipaddress.ip_address(ip)))
+        except ValueError:
+            pass
+    now = datetime.now(timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=5 * 365))
+            .add_extension(x509.SubjectAlternativeName(alt), critical=False)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    config.INBOX_CERT_DIR.mkdir(parents=True, exist_ok=True)
+    key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    try:
+        key_file.chmod(0o600)
+    except OSError:
+        pass
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    log.info("Certificat de la boîte de réception créé : %s", cert_file)
+    return cert_file, key_file
+
+
+def cert_fingerprint() -> Optional[str]:
+    """Empreinte SHA-256 (hexadécimal) du certificat en service : l'application Android la compare à celle du lien."""
+    cert_file, _key = cert_paths()
+    if not (config.INBOX_TLS and cert_file.exists()):
+        return None
+    import ssl
+    der = ssl.PEM_cert_to_DER_cert(cert_file.read_text(encoding="ascii"))
+    return hashlib.sha256(der).hexdigest()
+
+
+def inbox_link(token: str) -> str:
+    fp = cert_fingerprint()
+    return f"{public_base()}/a/#t={token}" + (f"&fp={fp}" if fp else "")
 
 
 def lan_address() -> Optional[str]:
@@ -184,7 +314,8 @@ def public_base() -> str:
     host = current_host()
     if host in ("0.0.0.0", "::", ""):
         host = (lan_addresses() or [None])[0] or lan_address() or "127.0.0.1"
-    return f"http://{host}:{config.INBOX_PORT}"
+    scheme = "https" if cert_fingerprint() else "http"
+    return f"{scheme}://{host}:{config.INBOX_PORT}"
 
 
 class InboxServer:
@@ -199,8 +330,10 @@ class InboxServer:
         if not config.INBOX_ENABLED:
             return False
         import uvicorn
+        tls = ensure_certificate()
+        extra = {"ssl_certfile": str(tls[0]), "ssl_keyfile": str(tls[1])} if tls else {}
         conf = uvicorn.Config(build_app(self._get_meta), host=current_host(), port=config.INBOX_PORT, log_level="warning",
-                              access_log=False, server_header=False)
+                              access_log=False, server_header=False, **extra)
         self._server = uvicorn.Server(conf)
         self._server.install_signal_handlers = lambda: None
         self._thread = threading.Thread(target=self._run, name="authority-inbox", daemon=True)
