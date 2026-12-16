@@ -690,7 +690,8 @@ async def admin_test_camera(body: ProbeIn):
                 asyncio.to_thread(camera_probe.probe_source, source, kind, config.PROBE_TIMEOUT_SEC, 1.0, size),
                 config.PROBE_TIMEOUT_SEC + 4)
         except asyncio.TimeoutError:
-            return {"ok": False, "error": "Délai dépassé : la source ne répond pas."}
+            # Sous Windows, une adresse sans réponse (port fermé) se termine souvent par ce délai : même conseil.
+            return {"ok": False, "error": "Délai dépassé : la source ne répond pas. " + camera_probe._hint(kind, opened=False)}
 
 
 @app.get("/api/admin/cameras/webcams")

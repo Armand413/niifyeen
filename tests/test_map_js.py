@@ -42,7 +42,7 @@ console.log(JSON.stringify(out));
 class MapLogicTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        done = subprocess.run([NODE, "-e", SCRIPT, str(STATIC / "map-logic.js")], capture_output=True, text=True, timeout=30)
+        done = subprocess.run([NODE, "-e", SCRIPT, str(STATIC / "map-logic.js")], capture_output=True, text=True, encoding="utf-8", timeout=30)
         assert done.returncode == 0, done.stderr
         cls.out = json.loads(done.stdout)
 
