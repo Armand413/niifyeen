@@ -89,7 +89,7 @@ class _SetupPageState extends State<SetupPage> {
   Future<void> _connect() async {
     final link = InboxLink.parse(_ctrl.text);
     if (link == null) {
-      setState(() => _error = 'Lien invalide. Exemple : http://192.168.1.20:8090/a/votre-jeton');
+      setState(() => _error = 'Lien invalide. Copiez le lien complet depuis la page « Autorités » (il commence par https:// et contient #t=…&fp=…).');
       return;
     }
     setState(() {
@@ -101,7 +101,9 @@ class _SetupPageState extends State<SetupPage> {
     } catch (_) {
       setState(() {
         _busy = false;
-        _error = 'Impossible de joindre le serveur. Vérifiez le Wi-Fi (même réseau que NiifYéén), l’adresse et le jeton.';
+        _error = link.encrypted
+            ? 'Impossible de joindre le serveur ou certificat différent de celui du lien. Vérifiez le Wi-Fi (même réseau que NiifYéén) et recopiez le lien.'
+            : 'Impossible de joindre le serveur. Vérifiez le Wi-Fi (même réseau que NiifYéén), l’adresse et le jeton.';
       });
       return;
     }
@@ -140,7 +142,7 @@ class _SetupPageState extends State<SetupPage> {
           ),
           const SizedBox(height: 24),
           const Text('Le lien est un secret : ne le partagez pas. Il reste uniquement sur ce téléphone. '
-              'La liaison est en HTTP non chiffré sur le réseau local.',
+              'La liaison est chiffrée (HTTPS) et l’application vérifie l’empreinte du certificat contenue dans le lien.',
               style: TextStyle(color: Colors.black54)),
         ],
       ),

@@ -2,7 +2,38 @@
  * Tout le texte venant du serveur est inséré avec textContent : rien n'est interprété comme du HTML. */
 (function () {
   "use strict";
-  var base = location.pathname.replace(/\/+$/, "");           // /a/<lien secret>
+  // Le jeton est après le « # » (#t=JETON&fp=…) : le navigateur ne l'envoie jamais dans l'adresse demandée au serveur.
+  // Anciens liens (/a/JETON) : on déplace le jeton derrière le « # » et on l'efface de la barre d'adresse.
+  var token = (function () {
+    var h = new URLSearchParams(location.hash.replace(/^#/, ""));
+    var t = h.get("t");
+    if (!t) {
+      var m = /^\/a\/([^\/?#]+)\/?$/.exec(location.pathname);
+      if (m) {
+        t = decodeURIComponent(m[1]);
+        try { history.replaceState(null, "", "/a/#t=" + encodeURIComponent(t)); } catch (e) { /* ignoré */ }
+      }
+    }
+    return t || "";
+  })();
+  var base = "";
+  function api(path, options) {
+    options = options || {};
+    options.headers = Object.assign({}, options.headers || {}, { "X-Inbox-Token": token });
+    options.cache = "no-store";
+    return fetch(base + "/api/" + path, options);
+  }
+  var photoUrls = {};                                          // photos chargées avec l'en-tête, gardées en mémoire (blob:)
+  function photoSrc(id, i) {
+    var key = id + "/" + i;
+    if (!photoUrls[key]) {
+      photoUrls[key] = api("photo/" + key).then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.blob();
+      }).then(function (b) { return URL.createObjectURL(b); });
+    }
+    return photoUrls[key];
+  }
   var data = { messages: [] }, seen = {}, lastSig = "", first = true, filter = "todo", soundOn = false, audio = null, failures = 0;
 
   function $(id) { return document.getElementById(id); }
@@ -65,8 +96,8 @@
   }, REMINDER_MS);
 
   // ---- photos en grand ----------------------------------------------------------------------------
-  function openPhoto(src, caption) {
-    $("lbImg").src = src; $("lbImg").alt = caption; $("lbCap").textContent = caption;
+  function openPhoto(id, i, caption) {
+    photoSrc(id, i).then(function (src) { $("lbImg").src = src; }).catch(function () { /* photo expirée */ }); $("lbImg").alt = caption; $("lbCap").textContent = caption;
     $("lightbox").hidden = false; $("lbClose").focus();
   }
   function closePhoto() { $("lightbox").hidden = true; $("lbImg").removeAttribute("src"); }
@@ -97,11 +128,11 @@
     if (m.photos.length) {
       var g = el("div", null, "gallery");
       m.photos.forEach(function (caption, i) {
-        var src = base + "/api/photo/" + m.id + "/" + i;
         var fig = el("figure", null, "shot"), btn = el("button"), img = document.createElement("img");
         btn.type = "button"; btn.setAttribute("aria-label", "Agrandir : " + caption);
-        img.src = src; img.alt = caption; img.loading = "lazy";
-        btn.append(img); btn.addEventListener("click", function () { openPhoto(src, caption); });
+        img.alt = caption;
+        photoSrc(m.id, i).then(function (src) { img.src = src; }).catch(function () { img.alt = caption + " (expirée)"; });
+        btn.append(img); btn.addEventListener("click", function () { openPhoto(m.id, i, caption); });
         fig.append(btn, el("figcaption", caption)); g.append(fig);
       });
       c.append(g);
@@ -113,13 +144,13 @@
     var act = el("div", null, "actions");
     if (!m.acknowledged) {
       var b = el("button", "Pris en charge", "ack"); b.type = "button";
-      b.addEventListener("click", function () { b.disabled = true; fetch(base + "/api/ack/" + m.id, { method: "POST" }).then(refresh); });
+      b.addEventListener("click", function () { b.disabled = true; api("ack/" + m.id, { method: "POST" }).then(refresh); });
       act.append(b);
     }
     var del = el("button", "Supprimer", "del"); del.type = "button";
     del.addEventListener("click", function () {
       if (!window.confirm("Supprimer cette alerte de votre boîte de réception ?")) return;
-      del.disabled = true; fetch(base + "/api/messages/" + m.id, { method: "DELETE" }).then(refresh);
+      del.disabled = true; api("messages/" + m.id, { method: "DELETE" }).then(refresh);
     });
     act.append(del); c.append(act);
     return c;
@@ -128,7 +159,7 @@
   var clearAll = $("clearAll");
   if (clearAll) clearAll.addEventListener("click", function () {
     if (!data.messages.length || !window.confirm("Supprimer toutes les alertes de votre boîte de réception ?")) return;
-    fetch(base + "/api/messages", { method: "DELETE" }).then(refresh);
+    api("messages", { method: "DELETE" }).then(refresh);
   });
 
   function render() {
@@ -170,7 +201,8 @@
     $("state").textContent = ok ? "En direct" : "Connexion perdue";
   }
   function refresh() {
-    return fetch(base + "/api/messages", { cache: "no-store" }).then(function (res) {
+    if (!token) { setLive(false); $("state").textContent = "Lien incomplet : demandez un nouveau lien"; return Promise.resolve(); }
+    return api("messages").then(function (res) {
       if (!res.ok) throw new Error("HTTP " + res.status);
       return res.json();
     }).then(function (payload) { failures = 0; setLive(true); ingest(payload); })

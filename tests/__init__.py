@@ -18,6 +18,7 @@ atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
 os.environ["NIIFYEEN_DB"] = os.path.join(_TMP, "test.db")
 os.environ["NIIFYEEN_RECORDINGS_DIR"] = os.path.join(_TMP, "recordings")
 os.environ["NIIFYEEN_INBOX_ENABLED"] = "0"          # pas de second serveur pendant les tests
+os.environ["NIIFYEEN_CERT_DIR"] = os.path.join(_TMP, "certs")
 os.environ["NIIFYEEN_AUTH"] = "0"                     # connexion testée à part (tests/test_auth.py)
 os.environ["NIIFYEEN_CAMERAS_FILE"] = os.path.join(_TMP, "cameras.json")
 

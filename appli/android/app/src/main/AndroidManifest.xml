@@ -8,7 +8,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- usesCleartextTraffic : la boîte de réception interne est en HTTP sur le réseau local (limite connue). -->
+    <!-- usesCleartextTraffic : seulement pour un serveur sans HTTPS (module cryptography absent). Par défaut la boîte
+         de réception est en HTTPS et l'application vérifie l'empreinte du certificat (voir lib/api.dart). -->
     <application
         android:label="NiifYéén Alertes"
         android:name="${applicationName}"

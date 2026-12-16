@@ -242,3 +242,7 @@ TARGET_DEFAULT_MINUTES = max(5, _env_int("NIIFYEEN_TARGET_DEFAULT_MINUTES", 120)
 TARGET_MAX_MINUTES = max(TARGET_DEFAULT_MINUTES, _env_int("NIIFYEEN_TARGET_MAX_MINUTES", 24 * 60))
 # Principe des quatre yeux : une cible n'est suivie qu'après validation par un *second* opérateur.
 TARGET_REQUIRE_VALIDATION = _env_bool("NIIFYEEN_TARGET_VALIDATION", False)
+
+# Boîte de réception des autorités en HTTPS (certificat auto-signé créé au premier démarrage, épinglé par l'application).
+INBOX_TLS = _env_bool("NIIFYEEN_INBOX_TLS", True)
+INBOX_CERT_DIR = Path(os.getenv("NIIFYEEN_CERT_DIR") or PROJECT_ROOT / "certs")

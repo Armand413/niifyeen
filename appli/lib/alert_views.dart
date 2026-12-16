@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 
 import 'api.dart';
@@ -88,8 +90,7 @@ class AlertCard extends StatelessWidget {
               borderRadius: BorderRadius.circular(12),
               child: alert.photos.isEmpty
                   ? _placeholder(84)
-                  : Image.network(api.photoUrl(alert.id, 0), width: 84, height: 84, fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => _placeholder(84)),
+                  : InboxPhoto(api: api, id: alert.id, index: 0, width: 84, height: 84, fallback: _placeholder(84)),
             ),
             const SizedBox(width: 12),
             Expanded(
@@ -175,7 +176,9 @@ class _AlertDetailPageState extends State<AlertDetailPage> {
 
   Widget _photo(int i) {
     final a = widget.alert;
-    final url = widget.api.photoUrl(a.id, i);
+    const expired = SizedBox(
+        height: 120,
+        child: Center(child: Text('Photo expirée (gardée en mémoire seulement)', style: TextStyle(color: Colors.white70))));
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -186,7 +189,9 @@ class _AlertDetailPageState extends State<AlertDetailPage> {
               builder: (_) => Scaffold(
                 backgroundColor: Colors.black,
                 appBar: AppBar(title: Text(a.photos[i])),
-                body: Center(child: InteractiveViewer(child: Image.network(url))),
+                body: Center(
+                    child: InteractiveViewer(
+                        child: InboxPhoto(api: widget.api, id: a.id, index: i, fit: BoxFit.contain, fallback: expired))),
               ),
             ),
           ),
@@ -196,9 +201,7 @@ class _AlertDetailPageState extends State<AlertDetailPage> {
               color: Colors.black,
               width: double.infinity,
               constraints: BoxConstraints(maxHeight: i == 0 ? 320 : 220),
-              child: Image.network(url, fit: BoxFit.contain,
-                  errorBuilder: (_, __, ___) => const SizedBox(
-                      height: 120, child: Center(child: Text('Photo expirée (gardée en mémoire seulement)', style: TextStyle(color: Colors.white70))))),
+              child: InboxPhoto(api: widget.api, id: a.id, index: i, fit: BoxFit.contain, fallback: expired),
             ),
           ),
         ),
@@ -396,6 +399,49 @@ class _PathRow extends StatelessWidget {
           ),
         ),
       ]),
+    );
+  }
+}
+
+
+/// Photo d'alerte chargée par l'API (jeton dans l'en-tête, certificat vérifié), puis affichée depuis la mémoire.
+class InboxPhoto extends StatelessWidget {
+  final InboxApi api;
+  final int id;
+  final int index;
+  final BoxFit fit;
+  final double? width;
+  final double? height;
+  final Widget fallback;
+
+  const InboxPhoto({
+    super.key,
+    required this.api,
+    required this.id,
+    required this.index,
+    required this.fallback,
+    this.fit = BoxFit.cover,
+    this.width,
+    this.height,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Uint8List?>(
+      future: api.photo(id, index),
+      builder: (context, snap) {
+        final bytes = snap.data;
+        if (bytes != null) {
+          return Image.memory(bytes, width: width, height: height, fit: fit, gaplessPlayback: true,
+              errorBuilder: (_, __, ___) => fallback);
+        }
+        if (snap.connectionState == ConnectionState.done) return fallback;
+        return SizedBox(
+          width: width,
+          height: height ?? 120,
+          child: const Center(child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))),
+        );
+      },
     );
   }
 }

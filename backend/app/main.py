@@ -187,7 +187,7 @@ async def lifespan(app: FastAPI):
         _db.close()
     app.state.inbox = inbox.InboxServer(lambda: app.state.camera_meta)
     if app.state.inbox.start():
-        print(f"[MAIN] Boîte de réception des autorités : {inbox.public_base()}/a/<lien de l'autorité>")
+        print(f"[MAIN] Boîte de réception des autorités : {inbox.public_base()}/a/#t=<jeton de l'autorité>")
     print(f"[MAIN] Caméras démarrées: {list(app.state.cams.keys())}")
     try:
         yield
@@ -1064,7 +1064,7 @@ def _authority_out(a: Authority) -> dict:
     """Autorité telle que l'affiche la page d'administration locale : le lien secret de sa boîte de réception, jamais le jeton seul."""
     view = dispatch.authority_view(a)
     token = view.pop("inbox_token", None)
-    view["inbox_url"] = f"{inbox.public_base()}/a/{token}" if token else None
+    view["inbox_url"] = inbox.inbox_link(token) if token else None
     return view
 
 
@@ -1082,7 +1082,8 @@ def api_authorities():
                 "inbox": {"enabled": config.INBOX_ENABLED, "port": config.INBOX_PORT,
                           "lan_forced": config.INBOX_HOST not in ("127.0.0.1", "localhost", "::1"),
                           "lan_open": inbox.lan_open(), "host": inbox.current_host(),
-                          "lan_ip": (inbox.lan_addresses() or [None])[0], "lan_ips": inbox.lan_addresses()},
+                          "lan_ip": (inbox.lan_addresses() or [None])[0], "lan_ips": inbox.lan_addresses(),
+                          "tls": inbox.cert_fingerprint() is not None},
                 "cooldown_sec": dispatch.COOLDOWN_SEC,
                 "cameras": [{"id": k, "label": v.get("label") or k} for k, v in getattr(app.state, "camera_meta", {}).items()]}
     finally:

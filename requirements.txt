@@ -9,3 +9,4 @@ opencv-python>=4.9
 ultralytics>=8.1      # YOLOv8 + ByteTrack (installe aussi torch)
 insightface>=0.7.3    # reconnaissance faciale (ArcFace)
 onnxruntime>=1.17     # moteur d'inférence d'InsightFace (CPU)
+cryptography>=42      # certificat HTTPS de la boîte de réception des autorités
